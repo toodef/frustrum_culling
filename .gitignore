@@ -1,0 +1,17 @@
+# build output
+build/
+build2/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+
+# editor / os noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# runtime logs (screenshots in shots/*.png stay tracked)
+shots/*.log
