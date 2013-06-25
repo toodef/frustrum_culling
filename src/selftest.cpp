@@ -1,5 +1,4 @@
-// CPU-only checks of the frustum math and the scene generator. These mirror the
-// Rust unit tests, so a port regression shows up without a GPU.
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -22,8 +21,7 @@ void check(bool ok, const char* what) {
 
 bool point_in_clip_space(const Mat4& vp, const Vec3& p) {
     Vec4 c = vp * Vec4{p.x, p.y, p.z, 1.0f};
-    return c.x >= -c.w && c.x <= c.w && c.y >= -c.w && c.y <= c.w && c.z >= -c.w &&
-           c.z <= c.w;
+    return c.x >= -c.w && c.x <= c.w && c.y >= -c.w && c.y <= c.w && c.z >= -c.w && c.z <= c.w;
 }
 
 Camera test_camera() {
@@ -51,7 +49,7 @@ struct XorShift {
     float next_f() { return static_cast<float>(next()) / 4294967295.0f; }
 };
 
-}  // namespace
+}
 
 int run_selftest() {
     g_failures = 0;
@@ -89,7 +87,6 @@ int run_selftest() {
         check(three_planes, "every corner touches exactly 3 planes");
     }
 
-    // 2. plane test == clip-space test for points, over 20k random samples
     {
         Camera cam = test_camera();
         Vec4 planes[6];
@@ -115,7 +112,6 @@ int run_selftest() {
         check(inside > 500, "test camera sees a meaningful number of samples");
     }
 
-    // 3. opposite directions do not overlap in front of the camera
     {
         Camera a = test_camera();
         Camera b = a;
@@ -133,7 +129,6 @@ int run_selftest() {
         check(both == 0, "opposite frustums are disjoint in front");
     }
 
-    // 4. the cloud is deterministic and index-stable
     {
         Scene s1 = scene_generate(2000);
         Scene s2 = scene_generate(2000);
@@ -158,7 +153,6 @@ int run_selftest() {
         check(stable, "growing the count keeps every existing cube in place");
     }
 
-    std::printf("%s: %d failure(s)\n", g_failures ? "SELFTEST FAILED" : "SELFTEST PASSED",
-                g_failures);
+    std::printf("%s: %d failure(s)\n", g_failures ? "SELFTEST FAILED" : "SELFTEST PASSED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

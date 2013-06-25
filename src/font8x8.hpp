@@ -1,4 +1,3 @@
-// Generated from the `font8x8` crate (BASIC_FONTS). Row y=0 is the top.
 #pragma once
 static const unsigned char FONT8X8[96][8] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // 0x20 ' '

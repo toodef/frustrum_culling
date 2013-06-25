@@ -3,8 +3,6 @@
 #include "math.hpp"
 #include "scene.hpp"
 
-// Camera + frustum extraction. Everything here is CPU-side and testable without
-// a GL context (see selftest.cpp).
 struct Camera {
     Vec3 pos{0.0f, 9.0f, 70.0f};
     float yaw = 0.0f;    // radians; 0 = looking down -Z
@@ -32,8 +30,6 @@ struct Camera {
         if (pitch < -1.55f) pitch = -1.55f;
     }
 
-    // 6 inward-facing planes (xyz = normal, w = offset) from the view-projection
-    // matrix, Gribb-Hartmann.
     void frustum_planes(Vec4 out[6]) const {
         Mat4 m = view_proj();
         Vec4 r0 = m.row(0), r1 = m.row(1), r2 = m.row(2), r3 = m.row(3);

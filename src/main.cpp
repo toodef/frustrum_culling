@@ -1,6 +1,3 @@
-// Win32 + WGL bootstrap, CLI, message loop. No third-party windowing library:
-// a probe context exists only to reach the WGL extension pointers that MSAA
-// pixel formats and a 4.3+ core context require.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
