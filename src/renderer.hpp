@@ -7,13 +7,30 @@
 #include "gl_loader.hpp"
 #include "scene.hpp"
 
-enum class CullMode { Cpu, Gpu };
+enum class CullMode { Cpu, Gpu, Gs };
 
-inline const char* cull_mode_label(CullMode m) { return m == CullMode::Cpu ? "CPU" : "GPU"; }
+inline const char* cull_mode_label(CullMode m) {
+    switch (m) {
+        case CullMode::Cpu: return "CPU";
+        case CullMode::Gpu: return "GPU";
+        case CullMode::Gs: return "GS ";
+    }
+    return "?";
+}
+
+inline CullMode next_cull_mode(CullMode m) {
+    switch (m) {
+        case CullMode::Cpu: return CullMode::Gpu;
+        case CullMode::Gpu: return CullMode::Gs;
+        case CullMode::Gs: return CullMode::Cpu;
+    }
+    return CullMode::Cpu;
+}
 
 struct FrameStats {
-    float cull_ms = 0.0f;    // visibility test only
+    float cull_ms = 0.0f;    // visibility test only (CPU loop / compute submit / GS submit)
     float upload_ms = 0.0f;  // compacted upload + draw-call submission (CPU path)
+    float readback_ms = 0.0f;  // GS mode: blocking wait for the GPU + list download
     uint32_t visible = 0;
     uint32_t ghosts = 0;
     uint32_t total = 0;
@@ -68,15 +85,21 @@ class Renderer {
                         const float fog[2], bool need_flags);
     FrameStats draw_gpu(const Mat4& view_proj, const Mat4& view, const Vec4 planes[6],
                         const float fog[2]);
+    FrameStats draw_gs(const Mat4& view_proj, const Mat4& view, const Vec4 planes[6],
+                       const float fog[2]);
+    // uploads `visible_` and issues the ordinary instanced draw (shared by the
+    // CPU path and by the GS path once the list comes back from the GPU)
+    void draw_visible(const Mat4& view_proj, const Mat4& view, const float fog[2]);
     void draw_ghosts(const Mat4& view_proj, const Mat4& view, const float fog[2], float alpha);
     void poll_readback();
     void bind_fixed_ssbo();
     void allocate(size_t count);
 
-    GLuint prog_cpu_ = 0, prog_gpu_ = 0, prog_cull_ = 0, prog_ghost_ = 0, prog_line_ = 0;
+    GLuint prog_cpu_ = 0, prog_gpu_ = 0, prog_cull_ = 0, prog_ghost_ = 0, prog_line_ = 0,
+           prog_gs_ = 0;
     GLuint vao_cpu_ = 0, vao_gpu_ = 0, vao_line_ = 0, vao_ground_ = 0;
     GLuint cube_vbo_ = 0, inst_vbo_ = 0, cpu_vis_vbo_ = 0, vis_idx_ = 0, flag_buf_ = 0,
-           indirect_ = 0, line_vbo_ = 0, ground_vbo_ = 0;
+           indirect_ = 0, line_vbo_ = 0, ground_vbo_ = 0, gs_stamp_ = 0;
     GLuint rb_bufs_[4] = {};
     GLsync rb_fences_[4] = {};
 
@@ -93,6 +116,11 @@ class Renderer {
           u_ghost_alpha_ = -1;
     GLint u_planes_ = -1, u_total_ = -1, u_line_vp_ = -1, u_line_color_ = -1,
           u_line_offset_ = -1;
+    GLint u_gs_vp_ = -1, u_gs_planes_ = -1, u_gs_frame_ = -1;
+
+    // GS path: indices downloaded from the GPU each frame
+    std::vector<uint32_t> gs_indices_;
+    uint32_t gs_frame_ = 0;
 
     uint32_t last_visible_gpu_ = 0;
     GpuTimer timer_;

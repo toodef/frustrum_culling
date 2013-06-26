@@ -176,6 +176,80 @@ void main() {
 }
 )GLSL";
 
+// ---- geometry-shader culling variant (research mode) --------------------
+// The vertex stage is deliberately trivial: it must run for EVERY cube,
+// because a geometry shader sits downstream of it. That missing saving is one
+// of the points this mode is meant to demonstrate.
+[[maybe_unused]] static const char* GS_PASS_VS = R"GLSL(#version 430 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 uViewProj;
+
+// gl_InstanceID is not exposed in the geometry shader on this driver (the GS
+// spec text is murky here), so the vertex stage forwards it as a flat varying.
+flat out uint vInst;
+
+void main() {
+    vInst = uint(gl_InstanceID);
+    gl_Position = uViewProj * vec4(aPos, 1.0);
+}
+)GLSL";
+
+[[maybe_unused]] static const char* GS_CULL = R"GLSL(#version 430 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+
+layout(std430, binding = 0) buffer DrawArgs {
+    uint uVertexCount;
+    uint uInstanceCount;
+    uint uFirstVertex;
+    uint uBaseInstance;
+};
+layout(std430, binding = 1) writeonly buffer VisibleIdx { uint uVisible[]; };
+layout(std430, binding = 2) readonly  buffer Instances  { vec4 uInst[]; };
+layout(std430, binding = 3) writeonly buffer Flags      { uint uFlags[]; };
+layout(std430, binding = 4) buffer Claim                { uint uClaim[]; };
+
+flat in uint vInst[];
+
+uniform vec4 uPlanes[6];
+uniform uint uFrame;
+
+void main() {
+    uint i = vInst[0];
+    vec4 posRadius = uInst[i * 3u + 0u];
+    float r = posRadius.w;
+
+    bool visible = true;
+    for (int p = 0; p < 6; ++p) {
+        if (dot(uPlanes[p].xyz, posRadius.xyz) + uPlanes[p].w < -r) {
+            visible = false;
+            break;
+        }
+    }
+    uFlags[i] = visible ? 1u : 0u;
+
+    // Each cube arrives as 12 independent triangles, so the test above runs
+    // 12 times per cube while the index may only be appended once. Whether
+    // gl_PrimitiveIDIn restarts per instance on an instanced draw is not
+    // guaranteed, so the cube is claimed with an atomic stamp instead: exactly
+    // one of the 12 invocations sees prev != uFrame and appends.
+    uint prev = atomicMax(uClaim[i], uFrame);
+    if (visible && prev != uFrame) {
+        uint slot = atomicAdd(uInstanceCount, 1u);
+        uVisible[slot] = i;
+    }
+
+    // Nothing is emitted on purpose: the pass only fills buffers and is run
+    // with GL_RASTERIZER_DISCARD on.
+}
+)GLSL";
+
+[[maybe_unused]] static const char* GS_PASS_FS = R"GLSL(#version 430 core
+out vec4 outColor;
+void main() { outColor = vec4(1.0); }
+)GLSL";
+
 [[maybe_unused]] static const char* LINE_VS = R"GLSL(#version 430 core
 layout(location = 0) in vec3 aPos;
 uniform mat4 uViewProj;

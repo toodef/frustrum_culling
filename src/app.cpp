@@ -184,7 +184,7 @@ void App::key_down(Key k) {
 
     switch (k) {
         case Key::M:
-            mode_ = (mode_ == CullMode::Cpu) ? CullMode::Gpu : CullMode::Cpu;
+            mode_ = next_cull_mode(mode_);
             std::printf("culling path: %s\n", cull_mode_label(mode_));
             break;
         case Key::F:
@@ -317,6 +317,8 @@ void App::draw_hud() {
     float mode_color[4] = {1.0f, 0.72f, 0.30f, 1.0f};
     if (mode_ == CullMode::Gpu) {
         mode_color[0] = 0.40f; mode_color[1] = 1.0f; mode_color[2] = 0.62f;
+    } else if (mode_ == CullMode::Gs) {
+        mode_color[0] = 1.0f; mode_color[1] = 0.45f; mode_color[2] = 0.45f;
     }
 
     const float s = 2.0f;
@@ -350,8 +352,11 @@ void App::draw_hud() {
     if (mode_ == CullMode::Cpu) {
         std::snprintf(buf, sizeof buf, "CPU CULL %6.2f ms test + %5.2f ms upload", stats_.cull_ms,
                       stats_.upload_ms);
-    } else {
+    } else if (mode_ == CullMode::Gpu) {
         std::snprintf(buf, sizeof buf, "CPU CULL  none - compute shader + indirect draw");
+    } else {
+        std::snprintf(buf, sizeof buf, "GS PASS %5.2f ms  DOWNLOAD %5.2f ms STALL  GATHER %5.2f ms",
+                      stats_.cull_ms, stats_.readback_ms, stats_.upload_ms);
     }
     hud_line(hud_, buf, 16.0f, y, s, white);
     y += line_h;

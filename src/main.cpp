@@ -54,7 +54,7 @@ void print_usage() {
         "\n"
         "OPTIONS:\n"
         "    --count N          number of cubes (default 500000; the cloud grows with it)\n"
-        "    --mode cpu|gpu     start with the CPU or GPU culling path (default cpu)\n"
+        "    --mode cpu|gpu|gs start culling path: CPU loop, compute shader, geometry shader\n"
         "    --vsync            enable vsync (default off, so the FPS counter is uncapped)\n"
         "    --size WxH         window size (default 1280x720)\n"
         "    --frames N         render N frames and exit (benchmark mode)\n"
@@ -69,7 +69,7 @@ void print_usage() {
         "KEYS:\n"
         "    WASD / SPACE / CTRL   fly (SHIFT = boost)\n"
         "    LMB drag              look around\n"
-        "    M                     switch culling: CPU <-> GPU shader\n"
+        "    M                     switch culling: CPU -> compute shader -> geometry shader\n"
         "    F                     freeze camera, fly the drawn frustum; again = step in\n"
         "    G                     ghost pass (culled cubes at alpha 0.2)\n"
         "    V                     vsync on/off\n"
@@ -87,7 +87,14 @@ void parse_args(int argc, char** argv, Args& args) {
         } else if (a == "--count" && i + 1 < argc) {
             args.count = static_cast<size_t>(std::atoll(argv[++i]));
         } else if (a == "--mode" && i + 1 < argc) {
-            args.mode = (std::strcmp(argv[++i], "gpu") == 0) ? CullMode::Gpu : CullMode::Cpu;
+            const char* m = argv[++i];
+            if (std::strcmp(m, "gpu") == 0) {
+                args.mode = CullMode::Gpu;
+            } else if (std::strcmp(m, "gs") == 0) {
+                args.mode = CullMode::Gs;
+            } else {
+                args.mode = CullMode::Cpu;
+            }
         } else if (a == "--vsync") {
             args.vsync = true;
         } else if (a == "--frames" && i + 1 < argc) {

@@ -76,6 +76,34 @@ GLuint make_compute_program(const char* cs) {
     return p;
 }
 
+GLuint make_geometry_program(const char* vs, const char* gs, const char* fs, const char* name) {
+    GLuint v = compile_shader(GL_VERTEX_SHADER, vs, name);
+    GLuint g = compile_shader(GL_GEOMETRY_SHADER, gs, name);
+    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs, name);
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, g);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        GLint len = 0;
+        glGetProgramiv(p, GL_INFO_LOG_LENGTH, &len);
+        std::vector<char> log(static_cast<size_t>(len > 1 ? len : 1), '\0');
+        glGetProgramInfoLog(p, len, nullptr, log.data());
+        std::fprintf(stderr, "geometry program link failed (%s):\n%s\n", name, log.data());
+        std::exit(1);
+    }
+    glDetachShader(p, v);
+    glDetachShader(p, g);
+    glDetachShader(p, f);
+    glDeleteShader(v);
+    glDeleteShader(g);
+    glDeleteShader(f);
+    return p;
+}
+
 std::vector<float> cube_vertices() {
     // (normal, tangent u, tangent v); every face is CCW seen from outside
     const float faces[6][3][3] = {
@@ -163,6 +191,7 @@ bool Renderer::init(std::vector<Instance> instances) {
     prog_ghost_ = make_program(GHOST_VS, GHOST_FS, "ghost");
     prog_line_ = make_program(LINE_VS, LINE_FS, "line");
     prog_cull_ = make_compute_program(CULL_CS);
+    prog_gs_ = make_geometry_program(GS_PASS_VS, GS_CULL, GS_PASS_FS, "gs-cull");
 
     u_cpu_vp_ = glGetUniformLocation(prog_cpu_, "uViewProj");
     u_cpu_view_ = glGetUniformLocation(prog_cpu_, "uView");
@@ -185,6 +214,9 @@ bool Renderer::init(std::vector<Instance> instances) {
     u_line_vp_ = glGetUniformLocation(prog_line_, "uViewProj");
     u_line_color_ = glGetUniformLocation(prog_line_, "uColor");
     u_line_offset_ = glGetUniformLocation(prog_line_, "uOffset");
+    u_gs_vp_ = glGetUniformLocation(prog_gs_, "uViewProj");
+    u_gs_planes_ = glGetUniformLocation(prog_gs_, "uPlanes");
+    u_gs_frame_ = glGetUniformLocation(prog_gs_, "uFrame");
 
     // ---- cube geometry ----
     std::vector<float> cube = cube_vertices();
@@ -201,6 +233,7 @@ bool Renderer::init(std::vector<Instance> instances) {
     glGenBuffers(1, &indirect_);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
     glBufferData(GL_SHADER_STORAGE_BUFFER, 16, nullptr, GL_DYNAMIC_DRAW);
+    glGenBuffers(1, &gs_stamp_);  // filled in allocate()
 
     // ---- VAO: CPU path (cube + per-instance attributes) ----
     glGenVertexArrays(1, &vao_cpu_);
@@ -270,6 +303,7 @@ void Renderer::shutdown() {
     glDeleteBuffers(1, &indirect_);
     glDeleteBuffers(1, &line_vbo_);
     glDeleteBuffers(1, &ground_vbo_);
+    glDeleteBuffers(1, &gs_stamp_);
     glDeleteBuffers(4, rb_bufs_);
     glDeleteVertexArrays(1, &vao_cpu_);
     glDeleteVertexArrays(1, &vao_gpu_);
@@ -280,6 +314,7 @@ void Renderer::shutdown() {
     glDeleteProgram(prog_cull_);
     glDeleteProgram(prog_ghost_);
     glDeleteProgram(prog_line_);
+    glDeleteProgram(prog_gs_);
 }
 
 void Renderer::bind_fixed_ssbo() {
@@ -287,6 +322,7 @@ void Renderer::bind_fixed_ssbo() {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, vis_idx_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, inst_vbo_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, flag_buf_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, gs_stamp_);
 }
 
 void Renderer::allocate(size_t cap) {
@@ -303,8 +339,15 @@ void Renderer::allocate(size_t cap) {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, flag_buf_);
     glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(cap * 4), nullptr,
                  GL_DYNAMIC_DRAW);
+
+    // GS path needs a per-cube claim stamp; zeroed so the first frame claims
+    std::vector<uint32_t> zeros(cap, 0u);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gs_stamp_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(cap * 4), zeros.data(),
+                 GL_DYNAMIC_DRAW);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
+    gs_indices_.assign(cap, 0u);
     inst_capacity_ = cap;
     vis_capacity_ = cap;
     flags_.assign(cap, 0u);
@@ -364,9 +407,18 @@ void Renderer::truncate_instances(size_t n) {
 FrameStats Renderer::draw(CullMode mode, const Mat4& view_proj, const Mat4& view,
                           const Vec4 planes[6], const float fog[2], bool ghosts,
                           float ghost_alpha) {
-    FrameStats stats = (mode == CullMode::Cpu)
-                           ? draw_cpu(view_proj, view, planes, fog, ghosts)
-                           : draw_gpu(view_proj, view, planes, fog);
+    FrameStats stats;
+    switch (mode) {
+        case CullMode::Cpu:
+            stats = draw_cpu(view_proj, view, planes, fog, ghosts);
+            break;
+        case CullMode::Gpu:
+            stats = draw_gpu(view_proj, view, planes, fog);
+            break;
+        case CullMode::Gs:
+            stats = draw_gs(view_proj, view, planes, fog);
+            break;
+    }
     if (ghosts) draw_ghosts(view_proj, view, fog, ghost_alpha);
     stats.total = static_cast<uint32_t>(instances_.size());
     stats.ghosts = stats.total - stats.visible;
@@ -400,6 +452,28 @@ FrameStats Renderer::draw_cpu(const Mat4& view_proj, const Mat4& view, const Vec
     st.cull_ms = static_cast<float>(now_ms() - t0);
     t0 = now_ms();
 
+    if (need_flags) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, flag_buf_);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(n * 4),
+                        flags_.data());
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    }
+
+    draw_visible(view_proj, view, fog);
+
+    st.upload_ms = static_cast<float>(now_ms() - t0);
+    st.visible = static_cast<uint32_t>(vis);
+    st.total = static_cast<uint32_t>(n);
+    st.gpu_count_is_exact = true;
+    return st;
+}
+
+// Uploads the compacted list already sitting in `visible_` and issues the plain
+// instanced draw. The CPU path fills that list itself; the GS path fills it from
+// the indices it downloaded back from the GPU.
+void Renderer::draw_visible(const Mat4& view_proj, const Mat4& view, const float fog[2]) {
+    const size_t vis = visible_.size();
+
     glBindBuffer(GL_ARRAY_BUFFER, cpu_vis_vbo_);
     if (vis > vis_capacity_) {
         size_t cap = 1024;
@@ -414,22 +488,83 @@ FrameStats Renderer::draw_cpu(const Mat4& view_proj, const Mat4& view, const Vec
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
-    if (need_flags) {
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, flag_buf_);
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(n * 4),
-                        flags_.data());
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    }
-
     glUseProgram(prog_cpu_);
     set_cube_uniforms(u_cpu_vp_, u_cpu_view_, u_cpu_light_, u_cpu_fog_, view_proj, view, fog);
     glBindVertexArray(vao_cpu_);
     if (vis > 0) glDrawArraysInstanced(GL_TRIANGLES, 0, CUBE_VERTS, static_cast<GLsizei>(vis));
     glBindVertexArray(0);
+}
 
+// Research path: the visibility test runs in a geometry shader (one invocation
+// per triangle, i.e. 12 per cube, because a GS cannot see the whole cube), the
+// surviving indices land in an SSBO, then they are downloaded to the CPU and
+// drawn through the ordinary CPU path. Everything the GPU saved on culling is
+// paid back as a pipeline flush plus a download.
+FrameStats Renderer::draw_gs(const Mat4& view_proj, const Mat4& view, const Vec4 planes[6],
+                             const float fog[2]) {
+    FrameStats st;
+    const uint32_t total = static_cast<uint32_t>(instances_.size());
+    st.total = total;
+    if (total == 0) {
+        visible_.clear();
+        return st;
+    }
+
+    float plane_data[24];
+    for (int i = 0; i < 6; ++i) {
+        plane_data[i * 4 + 0] = planes[i].x;
+        plane_data[i * 4 + 1] = planes[i].y;
+        plane_data[i * 4 + 2] = planes[i].z;
+        plane_data[i * 4 + 3] = planes[i].w;
+    }
+
+    double t0 = now_ms();
+    const uint32_t args[4] = {static_cast<uint32_t>(CUBE_VERTS), 0u, 0u, 0u};
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, args);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    bind_fixed_ssbo();
+
+    glUseProgram(prog_gs_);
+    glUniformMatrix4fv(u_gs_vp_, 1, GL_FALSE, view_proj.m);
+    glUniform4fv(u_gs_planes_, 6, plane_data);
+    glUniform1ui(u_gs_frame_, ++gs_frame_);
+
+    // Rasterization is off: the GS emits nothing, it only fills buffers.
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBindVertexArray(vao_gpu_);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, CUBE_VERTS, static_cast<GLsizei>(total));
+    glBindVertexArray(0);
+    glDisable(GL_RASTERIZER_DISCARD);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    st.cull_ms = static_cast<float>(now_ms() - t0);
+
+    // Blocking download of the compacted list. This is the cost the CPU path
+    // does not have: waiting for the GPU to finish, then copying the list back.
+    t0 = now_ms();
+    uint32_t out_args[4] = {};
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, out_args);
+    uint32_t vis = out_args[1];
+    if (vis > total) vis = total;
+    if (vis > gs_indices_.size()) gs_indices_.resize(vis);
+    if (vis > 0) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(vis) * 4,
+                           gs_indices_.data());
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    st.readback_ms = static_cast<float>(now_ms() - t0);
+
+    // Gather the instances by index and draw them the standard way.
+    t0 = now_ms();
+    visible_.clear();
+    visible_.reserve(vis);
+    for (uint32_t k = 0; k < vis; ++k) visible_.push_back(instances_[gs_indices_[k]]);
+    draw_visible(view_proj, view, fog);
     st.upload_ms = static_cast<float>(now_ms() - t0);
-    st.visible = static_cast<uint32_t>(vis);
-    st.total = static_cast<uint32_t>(n);
+
+    st.visible = vis;
     st.gpu_count_is_exact = true;
     return st;
 }
