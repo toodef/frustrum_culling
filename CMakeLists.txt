@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(frustrum_culling_cpp CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
@@ -21,6 +21,7 @@ add_executable(frustrum_culling_cpp
   src/text.cpp
   src/png.cpp
   src/gl_loader.cpp
+  src/shaders.cpp
   src/selftest.cpp
 )
 
