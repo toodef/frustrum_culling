@@ -129,7 +129,7 @@ void parse_args(int argc, char** argv, Args& args) {
         }
     }
     if (args.count < 1000) args.count = 1000;
-    if (args.count > 3000000) args.count = 3000000;
+    if (args.count > 20000000) args.count = 20000000;
     if (!args.shot.empty() && args.frames < 0) args.frames = 160;
 }
 
@@ -406,6 +406,14 @@ int main(int argc, char** argv) {
     std::printf("GL_RENDERER : %s\n", glGetString(GL_RENDERER));
     std::printf("GLSL        : %s\n", glGetString(GL_SHADING_LANGUAGE_VERSION));
     std::printf("msaa        : %d\n", args.msaa);
+    {
+        GLint ssbo_max = 0, wg_count = 0, wg_size = 0;
+        glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &ssbo_max);
+        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &wg_count);
+        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_SIZE, 0, &wg_size);
+        std::printf("ssbo max    : %.1f MB   compute groups: %d   local size: %d\n",
+                    static_cast<double>(ssbo_max) / (1024.0 * 1024.0), wg_count, wg_size);
+    }
     std::fflush(stdout);
 
     glEnable(GL_DEPTH_TEST);
@@ -421,6 +429,10 @@ int main(int argc, char** argv) {
     if (!app.init(args.width, args.height)) {
         std::fprintf(stderr, "app init failed\n");
         return 1;
+    }
+    {
+        const GLenum err = glGetError();
+        if (err != 0) std::fprintf(stderr, "[gl] error after init: %s\n", gl_error_string(err));
     }
 
     ShowWindow(hwnd, SW_SHOW);
@@ -462,10 +474,13 @@ int main(int argc, char** argv) {
     if (args.frames > 0) {
         const long n = app.bench_frames();
         if (n > 0) {
-            std::printf("BENCH culling=%s cubes=%zu frames=%ld avg_fps=%.1f avg_ms=%.2f\n",
-                        cull_mode_label(app.mode()), app.cube_count(), n,
-                        static_cast<double>(n) / app.bench_time(),
-                        1000.0 * app.bench_time() / static_cast<double>(n));
+            std::printf(
+                "BENCH culling=%s cubes=%zu frames=%ld avg_fps=%.1f avg_ms=%.2f "
+                "cpu_cull=%.3f gpu_cull=%.3f upload=%.3f readback=%.3f visible=%u\n",
+                cull_mode_label(app.mode()), app.cube_count(), n,
+                static_cast<double>(n) / app.bench_time(),
+                1000.0 * app.bench_time() / static_cast<double>(n), app.avg_cpu_cull(),
+                app.avg_gpu_cull(), app.avg_upload(), app.avg_readback(), app.stats().visible);
         }
     }
 

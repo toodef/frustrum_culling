@@ -15,3 +15,6 @@ desktop.ini
 
 # runtime logs (screenshots in shots/*.png stay tracked)
 shots/*.log
+
+# sweep log (the CSV next to it is tracked)
+report/*.log

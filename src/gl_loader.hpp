@@ -87,10 +87,15 @@ enum : GLenum {
     GL_CONDITION_SATISFIED = 0x911C,
 
     GL_TIME_ELAPSED = 0x88BF,
+    GL_TIMESTAMP = 0x8E28,
     GL_QUERY_RESULT = 0x8866,
     GL_QUERY_RESULT_AVAILABLE = 0x8867,
 
     GL_MULTISAMPLE = 0x809D,
+    GL_MAX_SHADER_STORAGE_BLOCK_SIZE = 0x90DE,
+    GL_MAX_COMPUTE_WORK_GROUP_COUNT = 0x91BE,
+    GL_MAX_COMPUTE_WORK_GROUP_SIZE = 0x91BF,
+    GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS = 0x90EB,
     GL_VERSION = 0x1F02,
     GL_RENDERER = 0x1F01,
     GL_SHADING_LANGUAGE_VERSION = 0x8B8C,
@@ -111,6 +116,8 @@ enum : GLenum {
     X(void, LineWidth, (GLfloat))                                              \
     X(void, DrawArrays, (GLenum, GLint, GLsizei))                               \
     X(const GLubyte*, GetString, (GLenum))                                     \
+    X(void, GetIntegerv, (GLenum, GLint*))                                     \
+    X(void, GetIntegeri_v, (GLenum, GLuint, GLint*))                           \
     X(GLenum, GetError, (void))                                                \
     X(void, PixelStorei, (GLenum, GLint))                                       \
     X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*)) \
@@ -168,7 +175,9 @@ enum : GLenum {
     X(void, DeleteQueries, (GLsizei, const GLuint*))                            \
     X(void, BeginQuery, (GLenum, GLuint))                                       \
     X(void, EndQuery, (GLenum))                                                 \
-    X(void, GetQueryObjectuiv, (GLuint, GLenum, GLuint*))
+    X(void, GetQueryObjectuiv, (GLuint, GLenum, GLuint*))                      \
+    X(void, QueryCounter, (GLuint, GLenum))                                    \
+    X(void, GetQueryObjectui64v, (GLuint, GLenum, GLuint64*))
 
 #define GL_DECLARE(ret, name, args)                                            \
     typedef ret(APIENTRY* PFN_gl##name) args;                                  \

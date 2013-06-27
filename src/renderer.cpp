@@ -183,6 +183,47 @@ void GpuTimer::end() {
     }
 }
 
+// ------------------------------------------------------------ GpuStampTimer
+
+bool GpuStampTimer::init() {
+    glGenQueries(SLOTS * 2, &q_[0][0]);
+    return q_[0][0] != 0;
+}
+
+void GpuStampTimer::begin() {
+    for (int i = 0; i < SLOTS; ++i) {
+        if (!issued_[i]) continue;
+        GLuint a = 0, b = 0;
+        glGetQueryObjectuiv(q_[i][0], GL_QUERY_RESULT_AVAILABLE, &a);
+        glGetQueryObjectuiv(q_[i][1], GL_QUERY_RESULT_AVAILABLE, &b);
+        if (a && b) {
+            GLuint64 t0 = 0, t1 = 0;
+            glGetQueryObjectui64v(q_[i][0], GL_QUERY_RESULT, &t0);
+            glGetQueryObjectui64v(q_[i][1], GL_QUERY_RESULT, &t1);
+            issued_[i] = false;
+            if (t1 > t0) last_ms_ = static_cast<float>(t1 - t0) / 1e6f;
+        }
+    }
+    active_ = -1;
+    for (int k = 0; k < SLOTS; ++k) {
+        const int i = next_;
+        next_ = (next_ + 1) % SLOTS;
+        if (!issued_[i]) {
+            glQueryCounter(q_[i][0], GL_TIMESTAMP);
+            active_ = i;
+            return;
+        }
+    }
+}
+
+void GpuStampTimer::end() {
+    if (active_ >= 0) {
+        glQueryCounter(q_[active_][1], GL_TIMESTAMP);
+        issued_[active_] = true;
+        active_ = -1;
+    }
+}
+
 // ---------------------------------------------------------------- Renderer
 
 bool Renderer::init(std::vector<Instance> instances) {
@@ -211,6 +252,14 @@ bool Renderer::init(std::vector<Instance> instances) {
 
     u_planes_ = glGetUniformLocation(prog_cull_, "uPlanes");
     u_total_ = glGetUniformLocation(prog_cull_, "uTotal");
+    u_base_ = glGetUniformLocation(prog_cull_, "uBase");
+    {
+        GLint max_groups = 0;
+        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &max_groups);
+        if (max_groups > 0) max_cull_groups_ = static_cast<GLuint>(max_groups);
+        std::printf("cull chunk  : %u groups per dispatch (%u cubes)\n", max_cull_groups_,
+                    max_cull_groups_ * 64u);
+    }
     u_line_vp_ = glGetUniformLocation(prog_line_, "uViewProj");
     u_line_color_ = glGetUniformLocation(prog_line_, "uColor");
     u_line_offset_ = glGetUniformLocation(prog_line_, "uOffset");
@@ -290,6 +339,7 @@ bool Renderer::init(std::vector<Instance> instances) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     timer_.init();
+    cull_timer_.init();
     set_instances(std::move(instances));
     return true;
 }
@@ -326,11 +376,16 @@ void Renderer::bind_fixed_ssbo() {
 }
 
 void Renderer::allocate(size_t cap) {
-    const GLsizeiptr inst_bytes = static_cast<GLsizeiptr>(cap * sizeof(Instance));
     glBindBuffer(GL_ARRAY_BUFFER, inst_vbo_);
-    glBufferData(GL_ARRAY_BUFFER, inst_bytes, nullptr, GL_DYNAMIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(cap * sizeof(Instance)), nullptr,
+                 GL_DYNAMIC_DRAW);
+    // The compacted copy starts small and grows on demand: duplicating the whole
+    // instance buffer up front would cost another 48 B per cube for nothing, which
+    // at twenty million cubes is a gigabyte.
+    const size_t vis_cap = 4096;
     glBindBuffer(GL_ARRAY_BUFFER, cpu_vis_vbo_);
-    glBufferData(GL_ARRAY_BUFFER, inst_bytes, nullptr, GL_DYNAMIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vis_cap * sizeof(Instance)), nullptr,
+                 GL_DYNAMIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
@@ -339,26 +394,41 @@ void Renderer::allocate(size_t cap) {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, flag_buf_);
     glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(cap * 4), nullptr,
                  GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
-    // GS path needs a per-cube claim stamp; zeroed so the first frame claims
+    // GS-only buffers (claim stamps, downloaded index list) are created on the
+    // first GS frame; the other two modes never allocate or touch them.
+    gs_buffers_ready_ = false;
+    gs_indices_.clear();
+    gs_frame_ = 0;
+
+    inst_capacity_ = cap;
+    vis_capacity_ = vis_cap;
+    flags_.assign(cap, 0u);
+    bind_fixed_ssbo();
+}
+
+void Renderer::ensure_gs_buffers(size_t n) {
+    if (gs_buffers_ready_ && gs_indices_.size() >= n) return;
+    const size_t cap = n + n / 8 + 1024;
     std::vector<uint32_t> zeros(cap, 0u);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, gs_stamp_);
     glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(cap * 4), zeros.data(),
                  GL_DYNAMIC_DRAW);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-
     gs_indices_.assign(cap, 0u);
-    inst_capacity_ = cap;
-    vis_capacity_ = cap;
-    flags_.assign(cap, 0u);
+    gs_frame_ = 0;  // stamps are zeroed, so the frame counter restarts with them
+    gs_buffers_ready_ = true;
     bind_fixed_ssbo();
 }
 
 void Renderer::set_instances(std::vector<Instance> instances) {
     instances_ = std::move(instances);
-    size_t cap = instances_.size() * 2;
-    if (cap < 1024) cap = 1024;
-    if (cap > 3000000) cap = 3000000;
+    // slack for the +/- hotkeys, but not a full duplicate: at twenty million
+    // cubes doubling the instance buffer would waste a gigabyte
+    size_t cap = instances_.size() + 65536;
+    if (cap < 4096) cap = 4096;
+    if (cap > 22000000) cap = 22000000;
     allocate(cap);
 
     glBindBuffer(GL_ARRAY_BUFFER, inst_vbo_);
@@ -509,6 +579,7 @@ FrameStats Renderer::draw_gs(const Mat4& view_proj, const Mat4& view, const Vec4
         visible_.clear();
         return st;
     }
+    ensure_gs_buffers(total);
 
     float plane_data[24];
     for (int i = 0; i < 6; ++i) {
@@ -593,9 +664,20 @@ FrameStats Renderer::draw_gpu(const Mat4& view_proj, const Mat4& view, const Vec
     glUseProgram(prog_cull_);
     glUniform4fv(u_planes_, 6, plane_data);
     glUniform1ui(u_total_, total);
-    GLuint groups = (total + 63) / 64;
-    if (groups == 0) groups = 1;
-    glDispatchCompute(groups, 1, 1);
+
+    // One dispatch may not exceed GL_MAX_COMPUTE_WORK_GROUP_COUNT per dimension
+    // (65535 on most drivers, i.e. ~4.19M cubes at 64 threads per group), so big
+    // clouds are dispatched in chunks with a base offset. Without this the
+    // dispatch is rejected with GL_INVALID_OPERATION and nothing is culled.
+    const uint32_t per_dispatch = max_cull_groups_ * 64u;
+    cull_timer_.begin();
+    for (uint32_t base = 0; base < total; base += per_dispatch) {
+        const uint32_t left = total - base;
+        const uint32_t n = (left < per_dispatch) ? left : per_dispatch;
+        glUniform1ui(u_base_, base);
+        glDispatchCompute((n + 63u) / 64u, 1, 1);
+    }
+    cull_timer_.end();
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT |
                     GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
 
@@ -623,6 +705,7 @@ FrameStats Renderer::draw_gpu(const Mat4& view_proj, const Mat4& view, const Vec
     st.visible = last_visible_gpu_;
     st.total = total;
     st.gpu_count_is_exact = false;
+    st.gpu_cull_ms = cull_timer_.last_ms();
     return st;
 }
 

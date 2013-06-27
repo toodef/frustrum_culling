@@ -133,7 +133,7 @@ long App::count_key_held() const {
 
 void App::bump_count(long delta, bool log) {
     const long target = std::min<long>(
-        std::max<long>(static_cast<long>(args_.count) + delta, 1000), 3000000);
+        std::max<long>(static_cast<long>(args_.count) + delta, 1000), 20000000);
     if (static_cast<size_t>(target) == args_.count) return;
     if (!have_cloud_) {
         args_.count = static_cast<size_t>(target);
@@ -211,7 +211,7 @@ void App::key_down(Key k) {
             break;
         case Key::RBracket: {
             size_t n = args_.count * 2;
-            if (n > 3000000) n = 3000000;
+            if (n > 20000000) n = 20000000;
             args_.count = n;
             rebuild_scene(n);
             break;
@@ -239,15 +239,17 @@ void App::mouse_look(float dx, float dy) {
     }
 }
 
-void App::frame(double dt) {
+void App::frame(double dt_in) {
     ++frame_index_;
-    if (dt > 0.1) dt = 0.1;
+    // Movement and key-repeat use a clamped step so a hitch cannot teleport the
+    // camera; the FPS counter and the benchmark must see the real frame time.
+    const double dt = (dt_in > 0.1) ? 0.1 : dt_in;
     const double frame_start = now_seconds();
 
-    fps_accum_ += dt;
+    fps_accum_ += dt_in;
     ++fps_frames_;
     if (frame_index_ > 30) {
-        bench_time_ += dt;
+        bench_time_ += dt_in;
         ++bench_frames_;
     }
     if (fps_accum_ >= 0.2 || fps_frames_ >= 30) {
@@ -293,6 +295,12 @@ void App::frame(double dt) {
     const float ground[4] = {0.055f, 0.065f, 0.095f, 1.0f};
     renderer_.draw_ground(view_proj, ground);
     stats_ = renderer_.draw(mode_, view_proj, view, planes, fog, ghosts_, ghost_alpha_);
+    if (frame_index_ > 30) {
+        bench_cull_sum_ += stats_.cull_ms;
+        bench_gpu_cull_sum_ += (mode_ == CullMode::Gpu) ? stats_.gpu_cull_ms : 0.0f;
+        bench_upload_sum_ += stats_.upload_ms;
+        bench_readback_sum_ += stats_.readback_ms;
+    }
 
     if (frustum_edit_) {
         Vec3 corners[8];
@@ -353,7 +361,8 @@ void App::draw_hud() {
         std::snprintf(buf, sizeof buf, "CPU CULL %6.2f ms test + %5.2f ms upload", stats_.cull_ms,
                       stats_.upload_ms);
     } else if (mode_ == CullMode::Gpu) {
-        std::snprintf(buf, sizeof buf, "CPU CULL  none - compute shader + indirect draw");
+        std::snprintf(buf, sizeof buf, "GPU KERNEL %6.2f ms (GL_TIMESTAMP) + indirect draw",
+                      stats_.gpu_cull_ms);
     } else {
         std::snprintf(buf, sizeof buf, "GS PASS %5.2f ms  DOWNLOAD %5.2f ms STALL  GATHER %5.2f ms",
                       stats_.cull_ms, stats_.readback_ms, stats_.upload_ms);

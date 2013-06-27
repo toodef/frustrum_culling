@@ -55,6 +55,18 @@ class App {
     const FrameStats& stats() const { return stats_; }
     long bench_frames() const { return bench_frames_; }
     double bench_time() const { return bench_time_; }
+    float avg_cpu_cull() const {
+        return bench_frames_ > 0 ? static_cast<float>(bench_cull_sum_ / bench_frames_) : 0.0f;
+    }
+    float avg_gpu_cull() const {
+        return bench_frames_ > 0 ? static_cast<float>(bench_gpu_cull_sum_ / bench_frames_) : 0.0f;
+    }
+    float avg_upload() const {
+        return bench_frames_ > 0 ? static_cast<float>(bench_upload_sum_ / bench_frames_) : 0.0f;
+    }
+    float avg_readback() const {
+        return bench_frames_ > 0 ? static_cast<float>(bench_readback_sum_ / bench_frames_) : 0.0f;
+    }
     size_t cube_count() const { return args_.count; }
     CullMode mode() const { return mode_; }
     float fps() const { return fps_value_; }
@@ -97,6 +109,10 @@ class App {
 
     double bench_time_ = 0.0;
     long bench_frames_ = 0;
+    double bench_cull_sum_ = 0.0;
+    double bench_gpu_cull_sum_ = 0.0;
+    double bench_upload_sum_ = 0.0;
+    double bench_readback_sum_ = 0.0;
 
     double count_repeat_at_ = 0.0;  // seconds; 0 = not repeating
     bool count_repeating_ = false;

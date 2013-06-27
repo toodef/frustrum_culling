@@ -156,9 +156,10 @@ layout(std430, binding = 3) writeonly buffer Flags      { uint uFlags[]; };
 
 uniform vec4  uPlanes[6];
 uniform uint  uTotal;
+uniform uint  uBase;    // first cube handled by this dispatch
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
+    uint i = uBase + gl_GlobalInvocationID.x;
     if (i >= uTotal) return;
 
     vec4 posRadius = uInst[i * 3u + 0u];

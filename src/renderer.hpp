@@ -13,7 +13,7 @@ inline const char* cull_mode_label(CullMode m) {
     switch (m) {
         case CullMode::Cpu: return "CPU";
         case CullMode::Gpu: return "GPU";
-        case CullMode::Gs: return "GS ";
+        case CullMode::Gs: return "GS";
     }
     return "?";
 }
@@ -31,6 +31,7 @@ struct FrameStats {
     float cull_ms = 0.0f;    // visibility test only (CPU loop / compute submit / GS submit)
     float upload_ms = 0.0f;  // compacted upload + draw-call submission (CPU path)
     float readback_ms = 0.0f;  // GS mode: blocking wait for the GPU + list download
+    float gpu_cull_ms = 0.0f;  // GPU path: compute dispatch alone, measured on the GPU
     uint32_t visible = 0;
     uint32_t ghosts = 0;
     uint32_t total = 0;
@@ -49,6 +50,25 @@ class GpuTimer {
 
    private:
     GLuint q_[SLOTS] = {};
+    bool issued_[SLOTS] = {};
+    int next_ = 0;
+    int active_ = -1;
+    float last_ms_ = 0.0f;
+};
+
+// Timestamps instead of GL_TIME_ELAPSED for the cull kernel: a TIME_ELAPSED
+// query cannot be nested inside the frame-wide one App::frame already runs, so
+// the kernel is bracketed by two GL_TIMESTAMP counters, which are free-standing.
+class GpuStampTimer {
+   public:
+    static constexpr int SLOTS = 8;
+    bool init();
+    void begin();
+    void end();
+    float last_ms() const { return last_ms_; }
+
+   private:
+    GLuint q_[SLOTS][2] = {};
     bool issued_[SLOTS] = {};
     int next_ = 0;
     int active_ = -1;
@@ -78,6 +98,7 @@ class Renderer {
     void begin_gpu_timer() { timer_.begin(); }
     void end_gpu_timer() { timer_.end(); }
     float gpu_frame_ms() const { return timer_.last_ms(); }
+    float gpu_cull_ms() const { return cull_timer_.last_ms(); }
     size_t count() const { return instances_.size(); }
 
    private:
@@ -94,6 +115,7 @@ class Renderer {
     void poll_readback();
     void bind_fixed_ssbo();
     void allocate(size_t count);
+    void ensure_gs_buffers(size_t n);
 
     GLuint prog_cpu_ = 0, prog_gpu_ = 0, prog_cull_ = 0, prog_ghost_ = 0, prog_line_ = 0,
            prog_gs_ = 0;
@@ -117,6 +139,8 @@ class Renderer {
     GLint u_planes_ = -1, u_total_ = -1, u_line_vp_ = -1, u_line_color_ = -1,
           u_line_offset_ = -1;
     GLint u_gs_vp_ = -1, u_gs_planes_ = -1, u_gs_frame_ = -1;
+    GLint u_base_ = -1;
+    GLuint max_cull_groups_ = 65535u;  // GL_MAX_COMPUTE_WORK_GROUP_COUNT, x axis
 
     // GS path: indices downloaded from the GPU each frame
     std::vector<uint32_t> gs_indices_;
@@ -124,4 +148,6 @@ class Renderer {
 
     uint32_t last_visible_gpu_ = 0;
     GpuTimer timer_;
+    GpuStampTimer cull_timer_;
+    bool gs_buffers_ready_ = false;
 };
