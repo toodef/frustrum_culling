@@ -69,6 +69,90 @@ void App::resize(int fb_width, int fb_height) {
 
 void App::shutdown() { renderer_.shutdown(); }
 
+bool App::init_cull_bench() {
+    // A tiny scene so the renderer builds its programs and VAOs; nothing from it
+    // is ever drawn in this mode.
+    Scene s = scene_generate(1024);
+    if (!renderer_.init(std::move(s.instances))) return false;
+    fb_width_ = args_.width;
+    fb_height_ = args_.height;
+    camera_.aspect = static_cast<float>(fb_width_) / static_cast<float>(fb_height_);
+
+    float hw = 1.0f, hh = 1.0f, hd = 1.0f;
+    scene_extent(args_.count, hw, hh, hd);
+    place_camera(hw, hh, hd);
+    return true;
+}
+
+void App::run_cull_bench(int frames) {
+    const size_t n = args_.count;
+    if (frames < 2) frames = 2;
+
+    float hw = 1.0f, hh = 1.0f, hd = 1.0f;
+    scene_extent(n, hw, hh, hd);
+
+    const double gen0 = now_seconds();
+    std::vector<Vec4> spheres;
+    const bool cpu_needs_data = (mode_ == CullMode::Cpu);
+    if (cpu_needs_data) spheres.resize(n);
+
+    if (!renderer_.cull_bench_init(n)) {
+        std::fprintf(stderr, "cull bench init failed\n");
+        return;
+    }
+    if (cpu_needs_data) {
+        for (size_t i = 0; i < n; ++i) {
+            const Instance inst = scene_cube_at(i, hw, hh, hd);
+            spheres[i] = Vec4{inst.pos_radius[0], inst.pos_radius[1], inst.pos_radius[2],
+                              inst.pos_radius[3]};
+        }
+        renderer_.cull_bench_upload(spheres.data(), n, 0);
+    } else {
+        // stream in chunks: a full CPU copy at 50M would be another 800 MB
+        const size_t chunk = 2000000;
+        std::vector<Vec4> buf(chunk);
+        for (size_t first = 0; first < n; first += chunk) {
+            const size_t left = n - first;
+            const size_t cnt = (left < chunk) ? left : chunk;
+            for (size_t k = 0; k < cnt; ++k) {
+                const Instance inst = scene_cube_at(first + k, hw, hh, hd);
+                buf[k] = Vec4{inst.pos_radius[0], inst.pos_radius[1], inst.pos_radius[2],
+                              inst.pos_radius[3]};
+            }
+            renderer_.cull_bench_upload(buf.data(), cnt, first);
+        }
+    }
+    const double gen_ms = (now_seconds() - gen0) * 1000.0;
+
+    Vec4 planes[6];
+    camera_.frustum_planes(planes);
+
+    double sum = 0.0, sum_rb = 0.0;
+    uint32_t visible = 0;
+    for (int f = 0; f < frames; ++f) {
+        if (mode_ == CullMode::Cpu) {
+            float ms = 0.0f;
+            visible = renderer_.cull_bench_cpu(spheres.data(), n, planes, ms);
+            if (f > 0) sum += ms;
+        } else {
+            float pass = 0.0f, rb = 0.0f;
+            visible = renderer_.cull_bench_gs(planes, n, pass, rb);
+            if (f > 0) {
+                sum += pass;
+                sum_rb += rb;
+            }
+        }
+    }
+
+    const double measured = static_cast<double>(frames - 1);
+    std::printf(
+        "CULLBENCH mode=%-3s cubes=%zu frames=%d test_ms=%.3f readback_ms=%.3f "
+        "visible=%u gen_ms=%.0f\n",
+        cull_mode_label(mode_), n, frames - 1, sum / measured, sum_rb / measured, visible,
+        gen_ms);
+    std::fflush(stdout);
+}
+
 void App::place_camera(float half_width, float half_height, float half_depth) {
     const float dist = half_depth * 1.5f + half_width * 0.25f;
     const float eye_y = half_height * 0.5f;

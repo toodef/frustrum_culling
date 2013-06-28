@@ -822,3 +822,103 @@ void Renderer::draw_frustum(const Mat4& view_proj, const Vec3 corners[8],
     glEnable(GL_DEPTH_TEST);
     glBindVertexArray(0);
 }
+
+// ---------------------------------------------------------- cull-only harness
+// Same visibility test, same geometry feed as the real GS path, but the only
+// per-cube data is a 16-byte sphere and nothing is rasterized or drawn. This is
+// what makes counts past the 22M-instance ceiling measurable at all.
+
+bool Renderer::cull_bench_init(size_t n) {
+    if (prog_cullonly_ == 0) {
+        prog_cullonly_ = make_geometry_program(CULLONLY_VS, CULLONLY_GS, GS_PASS_FS, "cull-only");
+        u_bench_planes_ = glGetUniformLocation(prog_cullonly_, "uPlanes");
+        u_bench_frame_ = glGetUniformLocation(prog_cullonly_, "uFrame");
+    }
+    if (bench_spheres_ == 0) glGenBuffers(1, &bench_spheres_);
+
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_spheres_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * sizeof(Vec4)), nullptr,
+                 GL_DYNAMIC_DRAW);
+
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * 4), nullptr,
+                 GL_DYNAMIC_DRAW);
+
+    std::vector<uint32_t> zeros(n, 0u);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gs_stamp_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * 4), zeros.data(),
+                 GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, indirect_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, vis_idx_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, bench_spheres_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, gs_stamp_);
+
+    bench_indices_.assign(n, 0u);
+    bench_frame_ = 0;
+    return true;
+}
+
+void Renderer::cull_bench_upload(const Vec4* spheres, size_t n, size_t first) {
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_spheres_);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, static_cast<GLintptr>(first * sizeof(Vec4)),
+                    static_cast<GLsizeiptr>(n * sizeof(Vec4)), spheres);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+}
+
+uint32_t Renderer::cull_bench_cpu(const Vec4* spheres, size_t n, const Vec4 planes[6],
+                                  float& ms) {
+    const double t0 = now_ms();
+    uint32_t cnt = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const Vec4& s = spheres[i];
+        Vec3 c{s.x, s.y, s.z};
+        if (sphere_inside(planes, c, s.w)) bench_indices_[cnt++] = static_cast<uint32_t>(i);
+    }
+    ms = static_cast<float>(now_ms() - t0);
+    return cnt;
+}
+
+uint32_t Renderer::cull_bench_gs(const Vec4 planes[6], size_t n, float& pass_ms,
+                                 float& readback_ms) {
+    float plane_data[24];
+    for (int i = 0; i < 6; ++i) {
+        plane_data[i * 4 + 0] = planes[i].x;
+        plane_data[i * 4 + 1] = planes[i].y;
+        plane_data[i * 4 + 2] = planes[i].z;
+        plane_data[i * 4 + 3] = planes[i].w;
+    }
+
+    const uint32_t args[4] = {static_cast<uint32_t>(CUBE_VERTS), 0u, 0u, 0u};
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, args);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    const double t0 = now_ms();
+    glUseProgram(prog_cullonly_);
+    glUniform4fv(u_bench_planes_, 6, plane_data);
+    glUniform1ui(u_bench_frame_, ++bench_frame_);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBindVertexArray(vao_gpu_);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, CUBE_VERTS, static_cast<GLsizei>(n));
+    glBindVertexArray(0);
+    glDisable(GL_RASTERIZER_DISCARD);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    pass_ms = static_cast<float>(now_ms() - t0);
+
+    const double t1 = now_ms();
+    uint32_t out[4] = {};
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, out);
+    uint32_t vis = out[1];
+    if (vis > n) vis = n;
+    if (vis > 0) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(vis) * 4,
+                           bench_indices_.data());
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    readback_ms = static_cast<float>(now_ms() - t1);
+    return vis;
+}

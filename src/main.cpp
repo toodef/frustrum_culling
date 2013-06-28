@@ -64,6 +64,8 @@ void print_usage() {
         "    --msaa N           MSAA sample count: 0 (default), 2, 4, 8\n"
         "    --cull-offset D,X  debug: frustum yawed D degrees and pushed X units\n"
         "    --selftest         run the CPU-side frustum/scene checks and exit\n"
+        "    --cull-only        measure the culling test alone (no drawing, 16 B per cube,\n"
+        "                       up to 50M cubes) and print a CULLBENCH line\n"
         "    -h, --help         show this help\n"
         "\n"
         "KEYS:\n"
@@ -110,6 +112,8 @@ void parse_args(int argc, char** argv, Args& args) {
             if (args.msaa > 8) args.msaa = 8;
         } else if (a == "--selftest") {
             args.selftest = true;
+        } else if (a == "--cull-only") {
+            args.cull_only = true;
         } else if (a == "--cull-offset" && i + 1 < argc) {
             float deg = 0.0f, dist = 0.0f;
             if (std::sscanf(argv[++i], "%f,%f", &deg, &dist) == 2) {
@@ -129,7 +133,10 @@ void parse_args(int argc, char** argv, Args& args) {
         }
     }
     if (args.count < 1000) args.count = 1000;
-    if (args.count > 20000000) args.count = 20000000;
+    // the harness keeps only a 16-byte sphere per cube, so it goes further than
+    // the full pipeline, which is capped by the 1 GB SSBO limit (~22M instances)
+    const size_t max_count = args.cull_only ? 50000000 : 20000000;
+    if (args.count > max_count) args.count = max_count;
     if (!args.shot.empty() && args.frames < 0) args.frames = 160;
 }
 
@@ -426,6 +433,19 @@ int main(int argc, char** argv) {
 
     App app(args);
     g_app = &app;
+    if (args.cull_only) {
+        if (!app.init_cull_bench()) {
+            std::fprintf(stderr, "cull bench init failed\n");
+            return 1;
+        }
+        app.run_cull_bench(args.frames > 0 ? static_cast<int>(args.frames) : 30);
+        app.shutdown();
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(glrc);
+        ReleaseDC(hwnd, dc);
+        DestroyWindow(hwnd);
+        return 0;
+    }
     if (!app.init(args.width, args.height)) {
         std::fprintf(stderr, "app init failed\n");
         return 1;

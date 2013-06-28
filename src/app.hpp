@@ -30,6 +30,7 @@ struct Args {
     float cull_offset_deg = 0.0f;
     float cull_offset_dist = 0.0f;
     bool selftest = false;
+    bool cull_only = false;  // benchmark harness: measure the test, draw nothing
 };
 
 // Installed by main.cpp (wglSwapIntervalEXT) so the app can flip vsync live.
@@ -40,6 +41,9 @@ class App {
     explicit App(const Args& args);
 
     bool init(int fb_width, int fb_height);
+    // cull-only harness: no scene, no drawing, just the visibility test
+    bool init_cull_bench();
+    void run_cull_bench(int frames);
     void shutdown();
     void resize(int fb_width, int fb_height);
 

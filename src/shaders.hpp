@@ -10,6 +10,9 @@ extern const char* const CUBE_FS;
 extern const char* const GHOST_VS;
 extern const char* const GHOST_FS;
 extern const char* const CULL_CS;
+// cull-only harness (6 sphere planes per cube, no per-cube colour/geometry)
+extern const char* const CULLONLY_VS;
+extern const char* const CULLONLY_GS;
 extern const char* const GS_PASS_VS;
 extern const char* const GS_CULL;
 extern const char* const GS_PASS_FS;

@@ -95,6 +95,16 @@ class Renderer {
     void draw_frustum(const Mat4& view_proj, const Vec3 corners[8], const float color[4],
                       int fb_width, int fb_height);
 
+    // ---- cull-only harness ------------------------------------------------
+    // Measures the visibility test by itself, with a 16-byte sphere per cube and
+    // no drawing at all. Exists so the experiment can be pushed past the 1 GB
+    // SSBO / 22M-instance ceiling of the full pipeline.
+    bool cull_bench_init(size_t n);
+    void cull_bench_upload(const Vec4* spheres, size_t n, size_t first);
+    uint32_t cull_bench_cpu(const Vec4* spheres, size_t n, const Vec4 planes[6], float& ms);
+    uint32_t cull_bench_gs(const Vec4 planes[6], size_t n, float& pass_ms,
+                           float& readback_ms);
+
     void begin_gpu_timer() { timer_.begin(); }
     void end_gpu_timer() { timer_.end(); }
     float gpu_frame_ms() const { return timer_.last_ms(); }
@@ -145,6 +155,14 @@ class Renderer {
     // GS path: indices downloaded from the GPU each frame
     std::vector<uint32_t> gs_indices_;
     uint32_t gs_frame_ = 0;
+
+    // cull-only harness state
+    GLuint prog_cullonly_ = 0;
+    GLuint bench_spheres_ = 0;
+    GLint u_bench_planes_ = -1;
+    GLint u_bench_frame_ = -1;
+    uint32_t bench_frame_ = 0;
+    std::vector<uint32_t> bench_indices_;
 
     uint32_t last_visible_gpu_ = 0;
     GpuTimer timer_;
