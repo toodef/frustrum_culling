@@ -824,39 +824,70 @@ void Renderer::draw_frustum(const Mat4& view_proj, const Vec3 corners[8],
 }
 
 // ---------------------------------------------------------- cull-only harness
-// Same visibility test, same geometry feed as the real GS path, but the only
-// per-cube data is a 16-byte sphere and nothing is rasterized or drawn. This is
-// what makes counts past the 22M-instance ceiling measurable at all.
+// Measures the visibility test on its own: no drawing, no scene, nothing but the
+// six-plane test and the collection of indices.
+//
+// Two data sources: a stored 16-byte sphere per cube in an SSBO, or the sphere
+// hashed from the cube index in the shader (no per-cube memory at all, which is
+// what makes 500M cubes possible).
+// Two feeds: one geometry-shader invocation per cube (a point) or twelve (a
+// 36-vertex cube, which is what the real pipeline pays).
 
-bool Renderer::cull_bench_init(size_t n) {
-    if (prog_cullonly_ == 0) {
-        prog_cullonly_ = make_geometry_program(CULLONLY_VS, CULLONLY_GS, GS_PASS_FS, "cull-only");
-        u_bench_planes_ = glGetUniformLocation(prog_cullonly_, "uPlanes");
-        u_bench_frame_ = glGetUniformLocation(prog_cullonly_, "uFrame");
+bool Renderer::cull_bench_init(size_t n, bool procedural, bool points_feed, const Vec3& half) {
+    bench_n_ = n;
+    bench_procedural_ = procedural;
+    bench_points_ = points_feed;
+    bench_half_ = half;
+    bench_frame_ = 0;
+
+    // About 23 % of the cloud survives the frustum, so a quarter plus slack is
+    // plenty and keeps 500M cubes' worth of indices under the 1 GB block limit.
+    bench_cap_ = n / 4 + (1u << 20);
+    bench_indices_.assign(bench_cap_, 0u);
+
+    if (bench_arr_tri_.prog == 0) {
+        bench_arr_tri_.prog =
+            make_geometry_program(CULLONLY_VS, CULLONLY_GS, GS_PASS_FS, "cull-arr-tri");
+        bench_arr_tri_.planes = glGetUniformLocation(bench_arr_tri_.prog, "uPlanes");
+        bench_arr_tri_.frame = glGetUniformLocation(bench_arr_tri_.prog, "uFrame");
     }
-    if (bench_spheres_ == 0) glGenBuffers(1, &bench_spheres_);
-
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_spheres_);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * sizeof(Vec4)), nullptr,
-                 GL_DYNAMIC_DRAW);
+    if (bench_proc_pts_.prog == 0) {
+        bench_proc_pts_.prog =
+            make_geometry_program(PROC_POINTS_VS, PROC_POINTS_GS, GS_PASS_FS, "cull-proc-pts");
+        bench_proc_pts_.planes = glGetUniformLocation(bench_proc_pts_.prog, "uPlanes");
+        bench_proc_pts_.half = glGetUniformLocation(bench_proc_pts_.prog, "uHalfExtent");
+    }
+    if (bench_proc_tri_.prog == 0) {
+        bench_proc_tri_.prog =
+            make_geometry_program(PROC_TRI_VS, PROC_TRI_GS, GS_PASS_FS, "cull-proc-tri");
+        bench_proc_tri_.planes = glGetUniformLocation(bench_proc_tri_.prog, "uPlanes");
+        bench_proc_tri_.half = glGetUniformLocation(bench_proc_tri_.prog, "uHalfExtent");
+        bench_proc_tri_.frame = glGetUniformLocation(bench_proc_tri_.prog, "uFrame");
+    }
+    if (bench_query_ == 0) glGenQueries(1, &bench_query_);
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * 4), nullptr,
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(bench_cap_ * 4), nullptr,
                  GL_DYNAMIC_DRAW);
 
-    std::vector<uint32_t> zeros(n, 0u);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gs_stamp_);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * 4), zeros.data(),
-                 GL_DYNAMIC_DRAW);
+    if (!procedural) {
+        if (bench_spheres_ == 0) glGenBuffers(1, &bench_spheres_);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_spheres_);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * sizeof(Vec4)),
+                     nullptr, GL_DYNAMIC_DRAW);
+    }
+    if (!points_feed) {
+        std::vector<uint32_t> zeros(n, 0u);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, gs_stamp_);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * 4), zeros.data(),
+                     GL_DYNAMIC_DRAW);
+    }
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, indirect_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, vis_idx_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, bench_spheres_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, gs_stamp_);
-
-    bench_indices_.assign(n, 0u);
-    bench_frame_ = 0;
     return true;
 }
 
@@ -867,20 +898,31 @@ void Renderer::cull_bench_upload(const Vec4* spheres, size_t n, size_t first) {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
 
-uint32_t Renderer::cull_bench_cpu(const Vec4* spheres, size_t n, const Vec4 planes[6],
-                                  float& ms) {
+uint32_t Renderer::cull_bench_cpu(const Vec4* spheres, const Vec4 planes[6], float& ms) {
     const double t0 = now_ms();
     uint32_t cnt = 0;
-    for (size_t i = 0; i < n; ++i) {
-        const Vec4& s = spheres[i];
-        Vec3 c{s.x, s.y, s.z};
-        if (sphere_inside(planes, c, s.w)) bench_indices_[cnt++] = static_cast<uint32_t>(i);
+    if (bench_procedural_) {
+        for (size_t i = 0; i < bench_n_; ++i) {
+            const Vec4 s = procedural_sphere(i, bench_half_.x, bench_half_.y, bench_half_.z);
+            if (sphere_inside(planes, Vec3{s.x, s.y, s.z}, s.w)) {
+                if (cnt < bench_cap_) bench_indices_[cnt] = static_cast<uint32_t>(i);
+                ++cnt;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < bench_n_; ++i) {
+            const Vec4& s = spheres[i];
+            if (sphere_inside(planes, Vec3{s.x, s.y, s.z}, s.w)) {
+                if (cnt < bench_cap_) bench_indices_[cnt] = static_cast<uint32_t>(i);
+                ++cnt;
+            }
+        }
     }
     ms = static_cast<float>(now_ms() - t0);
     return cnt;
 }
 
-uint32_t Renderer::cull_bench_gs(const Vec4 planes[6], size_t n, float& pass_ms,
+uint32_t Renderer::cull_bench_gs(const Vec4 planes[6], float& submit_ms, float& gpu_ms,
                                  float& readback_ms) {
     float plane_data[24];
     for (int i = 0; i < 6; ++i) {
@@ -890,29 +932,48 @@ uint32_t Renderer::cull_bench_gs(const Vec4 planes[6], size_t n, float& pass_ms,
         plane_data[i * 4 + 3] = planes[i].w;
     }
 
+    const BenchProg* bp = bench_procedural_
+                              ? (bench_points_ ? &bench_proc_pts_ : &bench_proc_tri_)
+                              : &bench_arr_tri_;
+
     const uint32_t args[4] = {static_cast<uint32_t>(CUBE_VERTS), 0u, 0u, 0u};
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, args);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
     const double t0 = now_ms();
-    glUseProgram(prog_cullonly_);
-    glUniform4fv(u_bench_planes_, 6, plane_data);
-    glUniform1ui(u_bench_frame_, ++bench_frame_);
+    glUseProgram(bp->prog);
+    glUniform4fv(bp->planes, 6, plane_data);
+    if (bp->half >= 0) glUniform3f(bp->half, bench_half_.x, bench_half_.y, bench_half_.z);
+    if (bp->frame >= 0) glUniform1ui(bp->frame, ++bench_frame_);
+
+    glBeginQuery(GL_TIME_ELAPSED, bench_query_);
     glEnable(GL_RASTERIZER_DISCARD);
     glBindVertexArray(vao_gpu_);
-    glDrawArraysInstanced(GL_TRIANGLES, 0, CUBE_VERTS, static_cast<GLsizei>(n));
+    if (bench_points_) {
+        glDrawArraysInstanced(GL_POINTS, 0, 1, static_cast<GLsizei>(bench_n_));
+    } else {
+        glDrawArraysInstanced(GL_TRIANGLES, 0, CUBE_VERTS, static_cast<GLsizei>(bench_n_));
+    }
     glBindVertexArray(0);
     glDisable(GL_RASTERIZER_DISCARD);
+    glEndQuery(GL_TIME_ELAPSED);
+    submit_ms = static_cast<float>(now_ms() - t0);
+
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-    pass_ms = static_cast<float>(now_ms() - t0);
+
+    // Blocking on purpose: this is exactly the stall the real GS path pays, and
+    // reading the counter first keeps the copy time out of the GPU figure.
+    GLuint64 ns = 0;
+    glGetQueryObjectui64v(bench_query_, GL_QUERY_RESULT, &ns);
+    gpu_ms = static_cast<float>(ns) / 1e6f;
 
     const double t1 = now_ms();
     uint32_t out[4] = {};
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, out);
     uint32_t vis = out[1];
-    if (vis > n) vis = n;
+    if (vis > bench_cap_) vis = static_cast<uint32_t>(bench_cap_);
     if (vis > 0) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
         glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(vis) * 4,

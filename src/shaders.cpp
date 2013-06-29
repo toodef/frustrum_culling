@@ -239,6 +239,132 @@ void main() {
 }
 )GLSL";
 
+const char* const PROC_POINTS_VS = R"GLSL(#version 430 core
+// One vertex per cube: the cheapest possible feed for a per-cube cull, so the
+// geometry shader runs once per cube instead of once per triangle.
+flat out uint vInst;
+
+void main() {
+    vInst = uint(gl_InstanceID);
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+}
+)GLSL";
+
+const char* const PROC_POINTS_GS = R"GLSL(#version 430 core
+layout(points) in;
+layout(points, max_vertices = 0) out;
+
+layout(std430, binding = 0) buffer DrawArgs {
+    uint uVertexCount;
+    uint uInstanceCount;
+    uint uFirstVertex;
+    uint uBaseInstance;
+};
+layout(std430, binding = 1) writeonly buffer VisibleIdx { uint uVisible[]; };
+
+flat in uint vInst[];
+
+uniform vec4  uPlanes[6];
+uniform vec3  uHalfExtent;
+
+// lowbias32 — identical in the C++ harness, so both sides test the same clouds
+uint lo_bias(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+float u01(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
+
+vec4 proc_sphere(uint i) {
+    uint h = lo_bias(i + 0x9e3779b9u);
+    vec3 c = vec3(u01(lo_bias(h ^ 0x68bc21ebu)),
+                  u01(lo_bias(h ^ 0x02e5be93u)),
+                  u01(lo_bias(h ^ 0x967a889bu))) * 2.0 - 1.0;
+    float r = mix(1.0, 5.0, u01(lo_bias(h ^ 0x368cc8b7u)));
+    return vec4(c * uHalfExtent, r);
+}
+
+void main() {
+    uint i = vInst[0];
+    vec4 s = proc_sphere(i);
+    bool visible = true;
+    for (int p = 0; p < 6; ++p) {
+        if (dot(uPlanes[p].xyz, s.xyz) + uPlanes[p].w < -s.w) { visible = false; break; }
+    }
+    if (visible) {
+        uint slot = atomicAdd(uInstanceCount, 1u);
+        uVisible[slot] = i;
+    }
+}
+)GLSL";
+
+const char* const PROC_TRI_VS = R"GLSL(#version 430 core
+// Thirty-six vertices per cube, as a real mesh would be fed: the price of
+// running the vertex stage for geometry that may be culled away.
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+
+flat out uint vInst;
+
+void main() {
+    vInst = uint(gl_InstanceID);
+    gl_Position = vec4(aPos, 1.0);
+}
+)GLSL";
+
+const char* const PROC_TRI_GS = R"GLSL(#version 430 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+
+layout(std430, binding = 0) buffer DrawArgs {
+    uint uVertexCount;
+    uint uInstanceCount;
+    uint uFirstVertex;
+    uint uBaseInstance;
+};
+layout(std430, binding = 1) writeonly buffer VisibleIdx { uint uVisible[]; };
+layout(std430, binding = 4) buffer Claim                { uint uClaim[]; };
+
+flat in uint vInst[];
+
+uniform vec4  uPlanes[6];
+uniform vec3  uHalfExtent;
+uniform uint  uFrame;
+
+uint lo_bias(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+float u01(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
+
+vec4 proc_sphere(uint i) {
+    uint h = lo_bias(i + 0x9e3779b9u);
+    vec3 c = vec3(u01(lo_bias(h ^ 0x68bc21ebu)),
+                  u01(lo_bias(h ^ 0x02e5be93u)),
+                  u01(lo_bias(h ^ 0x967a889bu))) * 2.0 - 1.0;
+    float r = mix(1.0, 5.0, u01(lo_bias(h ^ 0x368cc8b7u)));
+    return vec4(c * uHalfExtent, r);
+}
+
+void main() {
+    uint i = vInst[0];
+    vec4 s = proc_sphere(i);
+    bool visible = true;
+    for (int p = 0; p < 6; ++p) {
+        if (dot(uPlanes[p].xyz, s.xyz) + uPlanes[p].w < -s.w) { visible = false; break; }
+    }
+    // twelve invocations per cube: exactly one of them may append
+    uint prev = atomicMax(uClaim[i], uFrame);
+    if (visible && prev != uFrame) {
+        uint slot = atomicAdd(uInstanceCount, 1u);
+        uVisible[slot] = i;
+    }
+}
+)GLSL";
+
 const char* const GS_PASS_VS = R"GLSL(#version 430 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;

@@ -99,10 +99,10 @@ class Renderer {
     // Measures the visibility test by itself, with a 16-byte sphere per cube and
     // no drawing at all. Exists so the experiment can be pushed past the 1 GB
     // SSBO / 22M-instance ceiling of the full pipeline.
-    bool cull_bench_init(size_t n);
+    bool cull_bench_init(size_t n, bool procedural, bool points_feed, const Vec3& half);
     void cull_bench_upload(const Vec4* spheres, size_t n, size_t first);
-    uint32_t cull_bench_cpu(const Vec4* spheres, size_t n, const Vec4 planes[6], float& ms);
-    uint32_t cull_bench_gs(const Vec4 planes[6], size_t n, float& pass_ms,
+    uint32_t cull_bench_cpu(const Vec4* spheres, const Vec4 planes[6], float& ms);
+    uint32_t cull_bench_gs(const Vec4 planes[6], float& submit_ms, float& gpu_ms,
                            float& readback_ms);
 
     void begin_gpu_timer() { timer_.begin(); }
@@ -157,10 +157,22 @@ class Renderer {
     uint32_t gs_frame_ = 0;
 
     // cull-only harness state
-    GLuint prog_cullonly_ = 0;
+    struct BenchProg {
+        GLuint prog = 0;
+        GLint planes = -1;
+        GLint half = -1;
+        GLint frame = -1;
+    };
+    BenchProg bench_arr_tri_;   // spheres in an SSBO, 36-vertex feed
+    BenchProg bench_proc_pts_;  // spheres hashed from the index, 1-vertex feed
+    BenchProg bench_proc_tri_;  // spheres hashed from the index, 36-vertex feed
     GLuint bench_spheres_ = 0;
-    GLint u_bench_planes_ = -1;
-    GLint u_bench_frame_ = -1;
+    GLuint bench_query_ = 0;
+    bool bench_procedural_ = false;
+    bool bench_points_ = true;
+    size_t bench_n_ = 0;
+    size_t bench_cap_ = 0;
+    Vec3 bench_half_{1.0f, 1.0f, 1.0f};
     uint32_t bench_frame_ = 0;
     std::vector<uint32_t> bench_indices_;
 

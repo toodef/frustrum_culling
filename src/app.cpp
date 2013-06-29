@@ -90,36 +90,30 @@ void App::run_cull_bench(int frames) {
 
     float hw = 1.0f, hh = 1.0f, hd = 1.0f;
     scene_extent(n, hw, hh, hd);
+    const bool procedural = args_.proc;
+    const bool points_feed = procedural && !args_.gs_tri;
 
     const double gen0 = now_seconds();
     std::vector<Vec4> spheres;
-    const bool cpu_needs_data = (mode_ == CullMode::Cpu);
-    if (cpu_needs_data) spheres.resize(n);
-
-    if (!renderer_.cull_bench_init(n)) {
-        std::fprintf(stderr, "cull bench init failed\n");
-        return;
-    }
-    if (cpu_needs_data) {
+    if (!procedural) {
+        spheres.resize(n);
         for (size_t i = 0; i < n; ++i) {
             const Instance inst = scene_cube_at(i, hw, hh, hd);
             spheres[i] = Vec4{inst.pos_radius[0], inst.pos_radius[1], inst.pos_radius[2],
                               inst.pos_radius[3]};
         }
-        renderer_.cull_bench_upload(spheres.data(), n, 0);
-    } else {
-        // stream in chunks: a full CPU copy at 50M would be another 800 MB
+    }
+    if (!renderer_.cull_bench_init(n, procedural, points_feed, Vec3{hw, hh, hd})) {
+        std::fprintf(stderr, "cull bench init failed\n");
+        return;
+    }
+    if (!procedural) {
+        // stream in chunks so the upload does not need a second full copy
         const size_t chunk = 2000000;
-        std::vector<Vec4> buf(chunk);
         for (size_t first = 0; first < n; first += chunk) {
             const size_t left = n - first;
             const size_t cnt = (left < chunk) ? left : chunk;
-            for (size_t k = 0; k < cnt; ++k) {
-                const Instance inst = scene_cube_at(first + k, hw, hh, hd);
-                buf[k] = Vec4{inst.pos_radius[0], inst.pos_radius[1], inst.pos_radius[2],
-                              inst.pos_radius[3]};
-            }
-            renderer_.cull_bench_upload(buf.data(), cnt, first);
+            renderer_.cull_bench_upload(spheres.data() + first, cnt, first);
         }
     }
     const double gen_ms = (now_seconds() - gen0) * 1000.0;
@@ -127,29 +121,41 @@ void App::run_cull_bench(int frames) {
     Vec4 planes[6];
     camera_.frustum_planes(planes);
 
-    double sum = 0.0, sum_rb = 0.0;
+    double sum_cpu = 0.0, sum_submit = 0.0, sum_gpu = 0.0, sum_rb = 0.0;
     uint32_t visible = 0;
     for (int f = 0; f < frames; ++f) {
         if (mode_ == CullMode::Cpu) {
             float ms = 0.0f;
-            visible = renderer_.cull_bench_cpu(spheres.data(), n, planes, ms);
-            if (f > 0) sum += ms;
+            visible = renderer_.cull_bench_cpu(spheres.empty() ? nullptr : spheres.data(),
+                                               planes, ms);
+            if (f > 0) sum_cpu += ms;
         } else {
-            float pass = 0.0f, rb = 0.0f;
-            visible = renderer_.cull_bench_gs(planes, n, pass, rb);
+            float sub = 0.0f, gpu = 0.0f, rb = 0.0f;
+            visible = renderer_.cull_bench_gs(planes, sub, gpu, rb);
             if (f > 0) {
-                sum += pass;
+                sum_submit += sub;
+                sum_gpu += gpu;
                 sum_rb += rb;
             }
         }
     }
 
     const double measured = static_cast<double>(frames - 1);
-    std::printf(
-        "CULLBENCH mode=%-3s cubes=%zu frames=%d test_ms=%.3f readback_ms=%.3f "
-        "visible=%u gen_ms=%.0f\n",
-        cull_mode_label(mode_), n, frames - 1, sum / measured, sum_rb / measured, visible,
-        gen_ms);
+    if (mode_ == CullMode::Cpu) {
+        std::printf(
+            "CULLBENCH mode=CPU cubes=%zu feed=cpu data=%s frames=%d test_ms=%.3f "
+            "visible=%u gen_ms=%.0f\n",
+            n, procedural ? "proc" : "array", frames - 1, sum_cpu / measured, visible, gen_ms);
+    } else {
+        const double gpu = sum_gpu / measured;
+        const double rb = sum_rb / measured;
+        const double sub = sum_submit / measured;
+        std::printf(
+            "CULLBENCH mode=GS  cubes=%zu feed=%s data=%s frames=%d submit_ms=%.3f "
+            "gpu_ms=%.3f readback_ms=%.3f total_ms=%.3f visible=%u gen_ms=%.0f\n",
+            n, points_feed ? "points" : "tri", procedural ? "proc" : "array", frames - 1, sub,
+            gpu, rb, sub + gpu + rb, visible, gen_ms);
+    }
     std::fflush(stdout);
 }
 

@@ -114,6 +114,10 @@ void parse_args(int argc, char** argv, Args& args) {
             args.selftest = true;
         } else if (a == "--cull-only") {
             args.cull_only = true;
+        } else if (a == "--proc") {
+            args.proc = true;
+        } else if (a == "--gs-tri") {
+            args.gs_tri = true;
         } else if (a == "--cull-offset" && i + 1 < argc) {
             float deg = 0.0f, dist = 0.0f;
             if (std::sscanf(argv[++i], "%f,%f", &deg, &dist) == 2) {
@@ -135,7 +139,7 @@ void parse_args(int argc, char** argv, Args& args) {
     if (args.count < 1000) args.count = 1000;
     // the harness keeps only a 16-byte sphere per cube, so it goes further than
     // the full pipeline, which is capped by the 1 GB SSBO limit (~22M instances)
-    const size_t max_count = args.cull_only ? 50000000 : 20000000;
+    const size_t max_count = args.cull_only ? 500000000 : 20000000;
     if (args.count > max_count) args.count = max_count;
     if (!args.shot.empty() && args.frames < 0) args.frames = 160;
 }

@@ -28,6 +28,7 @@ enum : GLenum {
     GL_FALSE = 0,
     GL_TRUE = 1,
     GL_LINES = 0x0001,
+    GL_POINTS = 0x0000,
     GL_TRIANGLES = 0x0004,
     GL_DEPTH_BUFFER_BIT = 0x0100,
     GL_COLOR_BUFFER_BIT = 0x4000,
