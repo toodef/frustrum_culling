@@ -31,8 +31,7 @@ struct Args {
     float cull_offset_dist = 0.0f;
     bool selftest = false;
     bool cull_only = false;  // benchmark harness: measure the test, draw nothing
-    bool proc = false;       // harness: hash the sphere from the index, no buffers
-    bool gs_tri = false;     // harness: feed 36 vertices per cube instead of 1
+    bool proc = false;       // harness: hash the box from the index, no buffers
 };
 
 // Installed by main.cpp (wglSwapIntervalEXT) so the app can flip vsync live.

@@ -199,6 +199,67 @@ def fig_pipeline():
     save(fig, "fig5_pipeline")
 
 
+def load_mask():
+    rows = []
+    with open(os.path.join(HERE, "mask.csv"), newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            rows.append(r)
+    cpu, gpu = {}, {}
+    for r in rows:
+        if r["data"] != "proc":
+            continue
+        n = int(r["cubes"])
+        if r["mode"] == "CPU":
+            cpu[n] = {"ms": float(r["mask_ms"]), "visible": int(r["visible"])}
+        else:
+            gpu[n] = {"kernel": float(r["gpu_ms"]), "readback": float(r["readback_ms"]),
+                      "expand": float(r["expand_ms"]), "total": float(r["total_ms"]),
+                      "visible": int(r["visible"])}
+    return cpu, gpu
+
+
+def fig_mask():
+    cpu, gpu = load_mask()
+    xs = sorted(gpu)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(7.2, 3.2))
+
+    a1.plot(xs, [cpu[c]["ms"] for c in xs], marker="o", ms=4, lw=1.6, color=C_CPU,
+            label="CPU: тест + маска")
+    a1.plot(xs, [gpu[c]["total"] for c in xs], marker="s", ms=4, lw=1.6, color=C_GS,
+            label="GPU: всё (включая возврат)")
+    a1.plot(xs, [gpu[c]["kernel"] for c in xs], marker="^", ms=4, lw=1.6, color=C_KERNEL,
+            label="GPU: только ядро")
+    a1.set_xscale("log")
+    a1.set_yscale("log")
+    a1.set_xlabel("Количество кубов, млн")
+    a1.set_ylabel("Время на маску, мс")
+    a1.set_title("(а) маска целиком", fontsize=10)
+    a1.xaxis.set_major_locator(FixedLocator(xs))
+    a1.xaxis.set_major_formatter(FixedFormatter([f"{c//1000000}" for c in xs]))
+    a1.xaxis.set_minor_formatter(NullFormatter())
+    a1.legend(frameon=False, loc="upper left", fontsize=8)
+    tidy(a1)
+
+    idx = range(len(xs))
+    k = [gpu[c]["kernel"] for c in xs]
+    rb = [gpu[c]["readback"] for c in xs]
+    ex = [gpu[c]["expand"] for c in xs]
+    a2.bar(idx, k, width=0.6, color=C_KERNEL, label="ядро на GPU")
+    a2.bar(idx, rb, width=0.6, bottom=k, color=C_GS, label="чтение маски в RAM")
+    a2.bar(idx, ex, width=0.6, bottom=[a + b for a, b in zip(k, rb)], color=C_GPU2,
+           label="разбор маски на CPU")
+    a2.set_xticks(list(idx))
+    a2.set_xticklabels([f"{c//1000000}" for c in xs], fontsize=8)
+    a2.set_xlabel("Количество кубов, млн")
+    a2.set_ylabel("Время на кадр, мс")
+    a2.set_title("(б) состав GPU-пути", fontsize=10)
+    a2.legend(frameon=False, loc="upper left", fontsize=8)
+    tidy(a2)
+
+    fig.tight_layout()
+    save(fig, "fig6_mask")
+
+
 def main():
     cpu, pts, tri = load_proc()
     print("proc points:", len(cpu), len(pts), len(tri))
@@ -207,6 +268,7 @@ def main():
     fig_breakdown(cpu, pts)
     fig_feed(pts, tri)
     fig_pipeline()
+    fig_mask()
 
 
 if __name__ == "__main__":

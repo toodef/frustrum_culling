@@ -1,7 +1,7 @@
 #include "shaders.hpp"
 
-// The GLSL sources are translated to text at build time by the compiler only as
-// plain string literals; nothing here is preprocessed by GLSL.
+// GLSL sources. Every block here is compiled at run time; the C++ side only
+// carries the text.
 
 const char* const CUBE_VS_CPU = R"GLSL(#version 430 core
 layout(location = 0) in vec3 aPos;
@@ -79,8 +79,6 @@ void main() {
 }
 )GLSL";
 
-// Ghost pass: everything the cull pass rejected, at 20% alpha. Instances that
-// were visible are collapsed because the opaque pass already drew them.
 const char* const GHOST_VS = R"GLSL(#version 430 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -179,262 +177,6 @@ void main() {
 }
 )GLSL";
 
-// ---- geometry-shader culling variant (research mode) --------------------
-// The vertex stage is deliberately trivial: it must run for EVERY cube,
-// because a geometry shader sits downstream of it. That missing saving is one
-// of the points this mode is meant to demonstrate.
-const char* const CULLONLY_VS = R"GLSL(#version 430 core
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aNormal;
-
-// gl_InstanceID is not available in the geometry shader on this driver, so the
-// vertex stage forwards it. This stage runs for every vertex of every cube: the
-// harness keeps that cost because the real GS path pays it too.
-flat out uint vInst;
-
-void main() {
-    vInst = uint(gl_InstanceID);
-    gl_Position = vec4(aPos, 1.0);
-}
-)GLSL";
-
-const char* const CULLONLY_GS = R"GLSL(#version 430 core
-layout(triangles) in;
-layout(triangle_strip, max_vertices = 3) out;
-
-layout(std430, binding = 0) buffer DrawArgs {
-    uint uVertexCount;
-    uint uInstanceCount;
-    uint uFirstVertex;
-    uint uBaseInstance;
-};
-layout(std430, binding = 1) writeonly buffer VisibleIdx { uint uVisible[]; };
-layout(std430, binding = 2) readonly  buffer Spheres    { vec4 uSphere[]; };
-layout(std430, binding = 4) buffer Claim                { uint uClaim[]; };
-
-flat in uint vInst[];
-
-uniform vec4 uPlanes[6];
-uniform uint uFrame;
-
-void main() {
-    uint i = vInst[0];
-    vec4 s = uSphere[i];
-    float r = s.w;
-
-    bool visible = true;
-    for (int p = 0; p < 6; ++p) {
-        if (dot(uPlanes[p].xyz, s.xyz) + uPlanes[p].w < -r) {
-            visible = false;
-            break;
-        }
-    }
-
-    // A cube arrives as 12 primitives; exactly one of them may append the index.
-    uint prev = atomicMax(uClaim[i], uFrame);
-    if (visible && prev != uFrame) {
-        uint slot = atomicAdd(uInstanceCount, 1u);
-        uVisible[slot] = i;
-    }
-}
-)GLSL";
-
-const char* const PROC_POINTS_VS = R"GLSL(#version 430 core
-// One vertex per cube: the cheapest possible feed for a per-cube cull, so the
-// geometry shader runs once per cube instead of once per triangle.
-flat out uint vInst;
-
-void main() {
-    vInst = uint(gl_InstanceID);
-    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
-}
-)GLSL";
-
-const char* const PROC_POINTS_GS = R"GLSL(#version 430 core
-layout(points) in;
-layout(points, max_vertices = 0) out;
-
-layout(std430, binding = 0) buffer DrawArgs {
-    uint uVertexCount;
-    uint uInstanceCount;
-    uint uFirstVertex;
-    uint uBaseInstance;
-};
-layout(std430, binding = 1) writeonly buffer VisibleIdx { uint uVisible[]; };
-
-flat in uint vInst[];
-
-uniform vec4  uPlanes[6];
-uniform vec3  uHalfExtent;
-
-// lowbias32 — identical in the C++ harness, so both sides test the same clouds
-uint lo_bias(uint x) {
-    x ^= x >> 16; x *= 0x7feb352du;
-    x ^= x >> 15; x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
-float u01(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
-
-vec4 proc_sphere(uint i) {
-    uint h = lo_bias(i + 0x9e3779b9u);
-    vec3 c = vec3(u01(lo_bias(h ^ 0x68bc21ebu)),
-                  u01(lo_bias(h ^ 0x02e5be93u)),
-                  u01(lo_bias(h ^ 0x967a889bu))) * 2.0 - 1.0;
-    float r = mix(1.0, 5.0, u01(lo_bias(h ^ 0x368cc8b7u)));
-    return vec4(c * uHalfExtent, r);
-}
-
-void main() {
-    uint i = vInst[0];
-    vec4 s = proc_sphere(i);
-    bool visible = true;
-    for (int p = 0; p < 6; ++p) {
-        if (dot(uPlanes[p].xyz, s.xyz) + uPlanes[p].w < -s.w) { visible = false; break; }
-    }
-    if (visible) {
-        uint slot = atomicAdd(uInstanceCount, 1u);
-        uVisible[slot] = i;
-    }
-}
-)GLSL";
-
-const char* const PROC_TRI_VS = R"GLSL(#version 430 core
-// Thirty-six vertices per cube, as a real mesh would be fed: the price of
-// running the vertex stage for geometry that may be culled away.
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aNormal;
-
-flat out uint vInst;
-
-void main() {
-    vInst = uint(gl_InstanceID);
-    gl_Position = vec4(aPos, 1.0);
-}
-)GLSL";
-
-const char* const PROC_TRI_GS = R"GLSL(#version 430 core
-layout(triangles) in;
-layout(triangle_strip, max_vertices = 3) out;
-
-layout(std430, binding = 0) buffer DrawArgs {
-    uint uVertexCount;
-    uint uInstanceCount;
-    uint uFirstVertex;
-    uint uBaseInstance;
-};
-layout(std430, binding = 1) writeonly buffer VisibleIdx { uint uVisible[]; };
-layout(std430, binding = 4) buffer Claim                { uint uClaim[]; };
-
-flat in uint vInst[];
-
-uniform vec4  uPlanes[6];
-uniform vec3  uHalfExtent;
-uniform uint  uFrame;
-
-uint lo_bias(uint x) {
-    x ^= x >> 16; x *= 0x7feb352du;
-    x ^= x >> 15; x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
-float u01(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
-
-vec4 proc_sphere(uint i) {
-    uint h = lo_bias(i + 0x9e3779b9u);
-    vec3 c = vec3(u01(lo_bias(h ^ 0x68bc21ebu)),
-                  u01(lo_bias(h ^ 0x02e5be93u)),
-                  u01(lo_bias(h ^ 0x967a889bu))) * 2.0 - 1.0;
-    float r = mix(1.0, 5.0, u01(lo_bias(h ^ 0x368cc8b7u)));
-    return vec4(c * uHalfExtent, r);
-}
-
-void main() {
-    uint i = vInst[0];
-    vec4 s = proc_sphere(i);
-    bool visible = true;
-    for (int p = 0; p < 6; ++p) {
-        if (dot(uPlanes[p].xyz, s.xyz) + uPlanes[p].w < -s.w) { visible = false; break; }
-    }
-    // twelve invocations per cube: exactly one of them may append
-    uint prev = atomicMax(uClaim[i], uFrame);
-    if (visible && prev != uFrame) {
-        uint slot = atomicAdd(uInstanceCount, 1u);
-        uVisible[slot] = i;
-    }
-}
-)GLSL";
-
-const char* const GS_PASS_VS = R"GLSL(#version 430 core
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aNormal;
-uniform mat4 uViewProj;
-
-// gl_InstanceID is not exposed in the geometry shader on this driver (the GS
-// spec text is murky here), so the vertex stage forwards it as a flat varying.
-flat out uint vInst;
-
-void main() {
-    vInst = uint(gl_InstanceID);
-    gl_Position = uViewProj * vec4(aPos, 1.0);
-}
-)GLSL";
-
-const char* const GS_CULL = R"GLSL(#version 430 core
-layout(triangles) in;
-layout(triangle_strip, max_vertices = 3) out;
-
-layout(std430, binding = 0) buffer DrawArgs {
-    uint uVertexCount;
-    uint uInstanceCount;
-    uint uFirstVertex;
-    uint uBaseInstance;
-};
-layout(std430, binding = 1) writeonly buffer VisibleIdx { uint uVisible[]; };
-layout(std430, binding = 2) readonly  buffer Instances  { vec4 uInst[]; };
-layout(std430, binding = 3) writeonly buffer Flags      { uint uFlags[]; };
-layout(std430, binding = 4) buffer Claim                { uint uClaim[]; };
-
-flat in uint vInst[];
-
-uniform vec4 uPlanes[6];
-uniform uint uFrame;
-
-void main() {
-    uint i = vInst[0];
-    vec4 posRadius = uInst[i * 3u + 0u];
-    float r = posRadius.w;
-
-    bool visible = true;
-    for (int p = 0; p < 6; ++p) {
-        if (dot(uPlanes[p].xyz, posRadius.xyz) + uPlanes[p].w < -r) {
-            visible = false;
-            break;
-        }
-    }
-    uFlags[i] = visible ? 1u : 0u;
-
-    // Each cube arrives as 12 independent triangles, so the test above runs
-    // 12 times per cube while the index may only be appended once. Whether
-    // gl_PrimitiveIDIn restarts per instance on an instanced draw is not
-    // guaranteed, so the cube is claimed with an atomic stamp instead: exactly
-    // one of the 12 invocations sees prev != uFrame and appends.
-    uint prev = atomicMax(uClaim[i], uFrame);
-    if (visible && prev != uFrame) {
-        uint slot = atomicAdd(uInstanceCount, 1u);
-        uVisible[slot] = i;
-    }
-
-    // Nothing is emitted on purpose: the pass only fills buffers and is run
-    // with GL_RASTERIZER_DISCARD on.
-}
-)GLSL";
-
-const char* const GS_PASS_FS = R"GLSL(#version 430 core
-out vec4 outColor;
-void main() { outColor = vec4(1.0); }
-)GLSL";
-
 const char* const LINE_VS = R"GLSL(#version 430 core
 layout(location = 0) in vec3 aPos;
 uniform mat4 uViewProj;
@@ -471,5 +213,75 @@ out vec4 outColor;
 void main() {
     float a = texture(uTex, vUV).r;
     outColor = vec4(uColor.rgb, uColor.a * a);
+}
+)GLSL";
+
+const char* const MASK_CS = R"GLSL(#version 430 core
+// Writes a one-bit-per-cube visibility mask. The test is an axis-aligned box
+// against the six frustum planes: the plane's support radius is the projected
+// extent of the box, |nx|*hx + |ny|*hy + |nz|*hz.
+//
+// 64 threads per group -> 64 bits = two 32-bit words, assembled in shared memory
+// so the mask is written without a single global atomic.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 5) writeonly buffer Mask      { uint uMask[]; };
+layout(std430, binding = 2) readonly  buffer Instances { vec4 uInst[]; };
+
+uniform vec4  uPlanes[6];
+uniform uint  uTotal;
+uniform uint  uBase;        // first cube handled by this dispatch
+uniform uint  uProcedural;  // 0: read the instance buffer, 1: hash from the index
+uniform vec3  uHalfExtent;  // cloud half extents, procedural path only
+
+shared uint sWords[2];
+
+uint lo_bias(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+float u01(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
+
+bool aabb_visible(vec3 c, vec3 h) {
+    for (int p = 0; p < 6; ++p) {
+        vec4 pl = uPlanes[p];
+        float d = dot(pl.xyz, c) + pl.w;
+        float r = abs(pl.x) * h.x + abs(pl.y) * h.y + abs(pl.z) * h.z;
+        if (d < -r) return false;
+    }
+    return true;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane < 2u) sWords[lane] = 0u;
+    barrier();
+
+    uint i = uBase + gl_GlobalInvocationID.x;
+    if (i < uTotal) {
+        vec3 c, h;
+        if (uProcedural != 0u) {
+            uint g = lo_bias(i + 0x9e3779b9u);
+            c = vec3(u01(lo_bias(g ^ 0x68bc21ebu)),
+                     u01(lo_bias(g ^ 0x02e5be93u)),
+                     u01(lo_bias(g ^ 0x967a889bu))) * 2.0 - 1.0;
+            c *= uHalfExtent;
+            h = vec3(1.0);  // unit cubes, matching the CPU side byte for byte
+        } else {
+            uint b = i * 3u;
+            c = uInst[b + 0u].xyz;
+            h = uInst[b + 1u].xyz;
+        }
+        if (aabb_visible(c, h)) atomicOr(sWords[lane >> 5], 1u << (lane & 31u));
+    }
+    barrier();
+
+    if (lane == 0u) {
+        uint w = (uBase + gl_WorkGroupID.x * 64u) >> 5;
+        uMask[w + 0u] = sWords[0];
+        uMask[w + 1u] = sWords[1];
+    }
 }
 )GLSL";

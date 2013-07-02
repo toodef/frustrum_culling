@@ -1,5 +1,6 @@
 #include "renderer.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -73,34 +74,6 @@ GLuint make_compute_program(const char* cs) {
     }
     glDetachShader(p, c);
     glDeleteShader(c);
-    return p;
-}
-
-GLuint make_geometry_program(const char* vs, const char* gs, const char* fs, const char* name) {
-    GLuint v = compile_shader(GL_VERTEX_SHADER, vs, name);
-    GLuint g = compile_shader(GL_GEOMETRY_SHADER, gs, name);
-    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs, name);
-    GLuint p = glCreateProgram();
-    glAttachShader(p, v);
-    glAttachShader(p, g);
-    glAttachShader(p, f);
-    glLinkProgram(p);
-    GLint ok = 0;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        GLint len = 0;
-        glGetProgramiv(p, GL_INFO_LOG_LENGTH, &len);
-        std::vector<char> log(static_cast<size_t>(len > 1 ? len : 1), '\0');
-        glGetProgramInfoLog(p, len, nullptr, log.data());
-        std::fprintf(stderr, "geometry program link failed (%s):\n%s\n", name, log.data());
-        std::exit(1);
-    }
-    glDetachShader(p, v);
-    glDetachShader(p, g);
-    glDetachShader(p, f);
-    glDeleteShader(v);
-    glDeleteShader(g);
-    glDeleteShader(f);
     return p;
 }
 
@@ -232,7 +205,7 @@ bool Renderer::init(std::vector<Instance> instances) {
     prog_ghost_ = make_program(GHOST_VS, GHOST_FS, "ghost");
     prog_line_ = make_program(LINE_VS, LINE_FS, "line");
     prog_cull_ = make_compute_program(CULL_CS);
-    prog_gs_ = make_geometry_program(GS_PASS_VS, GS_CULL, GS_PASS_FS, "gs-cull");
+    prog_mask_ = make_compute_program(MASK_CS);
 
     u_cpu_vp_ = glGetUniformLocation(prog_cpu_, "uViewProj");
     u_cpu_view_ = glGetUniformLocation(prog_cpu_, "uView");
@@ -263,10 +236,11 @@ bool Renderer::init(std::vector<Instance> instances) {
     u_line_vp_ = glGetUniformLocation(prog_line_, "uViewProj");
     u_line_color_ = glGetUniformLocation(prog_line_, "uColor");
     u_line_offset_ = glGetUniformLocation(prog_line_, "uOffset");
-    u_gs_vp_ = glGetUniformLocation(prog_gs_, "uViewProj");
-    u_gs_planes_ = glGetUniformLocation(prog_gs_, "uPlanes");
-    u_gs_frame_ = glGetUniformLocation(prog_gs_, "uFrame");
-
+    u_mask_planes_ = glGetUniformLocation(prog_mask_, "uPlanes");
+    u_mask_total_ = glGetUniformLocation(prog_mask_, "uTotal");
+    u_mask_base_ = glGetUniformLocation(prog_mask_, "uBase");
+    u_mask_proc_ = glGetUniformLocation(prog_mask_, "uProcedural");
+    u_mask_half_ = glGetUniformLocation(prog_mask_, "uHalfExtent");
     // ---- cube geometry ----
     std::vector<float> cube = cube_vertices();
     glGenBuffers(1, &cube_vbo_);
@@ -282,7 +256,9 @@ bool Renderer::init(std::vector<Instance> instances) {
     glGenBuffers(1, &indirect_);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
     glBufferData(GL_SHADER_STORAGE_BUFFER, 16, nullptr, GL_DYNAMIC_DRAW);
-    glGenBuffers(1, &gs_stamp_);  // filled in allocate()
+    // the mask buffer is sized per mode: allocate() covers the drawn set,
+    // mask_bench_init() covers the harness
+    glGenBuffers(1, &mask_buf_);
 
     // ---- VAO: CPU path (cube + per-instance attributes) ----
     glGenVertexArrays(1, &vao_cpu_);
@@ -353,7 +329,7 @@ void Renderer::shutdown() {
     glDeleteBuffers(1, &indirect_);
     glDeleteBuffers(1, &line_vbo_);
     glDeleteBuffers(1, &ground_vbo_);
-    glDeleteBuffers(1, &gs_stamp_);
+    glDeleteBuffers(1, &mask_buf_);
     glDeleteBuffers(4, rb_bufs_);
     glDeleteVertexArrays(1, &vao_cpu_);
     glDeleteVertexArrays(1, &vao_gpu_);
@@ -364,7 +340,7 @@ void Renderer::shutdown() {
     glDeleteProgram(prog_cull_);
     glDeleteProgram(prog_ghost_);
     glDeleteProgram(prog_line_);
-    glDeleteProgram(prog_gs_);
+    glDeleteProgram(prog_mask_);
 }
 
 void Renderer::bind_fixed_ssbo() {
@@ -372,7 +348,7 @@ void Renderer::bind_fixed_ssbo() {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, vis_idx_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, inst_vbo_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, flag_buf_);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, gs_stamp_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, mask_buf_);
 }
 
 void Renderer::allocate(size_t cap) {
@@ -396,11 +372,16 @@ void Renderer::allocate(size_t cap) {
                  GL_DYNAMIC_DRAW);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
-    // GS-only buffers (claim stamps, downloaded index list) are created on the
-    // first GS frame; the other two modes never allocate or touch them.
-    gs_buffers_ready_ = false;
-    gs_indices_.clear();
-    gs_frame_ = 0;
+    // One bit per cube: 64 threads write 64 bits, i.e. two 32-bit words per group.
+    // Two spare words absorb the tail group, which always writes a full pair.
+    const size_t words = (cap + 63) / 64 * 2 + 2;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, mask_buf_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(words * 4), nullptr,
+                 GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    mask_words_ = words;
+    mask_cpu_.assign(words, 0u);
+    mask_gpu_.assign(words, 0u);
 
     inst_capacity_ = cap;
     vis_capacity_ = vis_cap;
@@ -408,17 +389,17 @@ void Renderer::allocate(size_t cap) {
     bind_fixed_ssbo();
 }
 
-void Renderer::ensure_gs_buffers(size_t n) {
-    if (gs_buffers_ready_ && gs_indices_.size() >= n) return;
-    const size_t cap = n + n / 8 + 1024;
-    std::vector<uint32_t> zeros(cap, 0u);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gs_stamp_);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(cap * 4), zeros.data(),
+void Renderer::ensure_bench_buffers(size_t n) {
+    const size_t words = (n + 63) / 64 * 2 + 2;
+    if (mask_words_ >= words) return;
+    std::vector<uint32_t> zeros(words, 0u);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, mask_buf_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(words * 4), zeros.data(),
                  GL_DYNAMIC_DRAW);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    gs_indices_.assign(cap, 0u);
-    gs_frame_ = 0;  // stamps are zeroed, so the frame counter restarts with them
-    gs_buffers_ready_ = true;
+    mask_words_ = words;
+    mask_cpu_.assign(words, 0u);
+    mask_gpu_.assign(words, 0u);
     bind_fixed_ssbo();
 }
 
@@ -485,8 +466,8 @@ FrameStats Renderer::draw(CullMode mode, const Mat4& view_proj, const Mat4& view
         case CullMode::Gpu:
             stats = draw_gpu(view_proj, view, planes, fog);
             break;
-        case CullMode::Gs:
-            stats = draw_gs(view_proj, view, planes, fog);
+        case CullMode::Mask:
+            stats = draw_mask(view_proj, view, planes, fog);
             break;
     }
     if (ghosts) draw_ghosts(view_proj, view, fog, ghost_alpha);
@@ -565,13 +546,13 @@ void Renderer::draw_visible(const Mat4& view_proj, const Mat4& view, const float
     glBindVertexArray(0);
 }
 
-// Research path: the visibility test runs in a geometry shader (one invocation
-// per triangle, i.e. 12 per cube, because a GS cannot see the whole cube), the
-// surviving indices land in an SSBO, then they are downloaded to the CPU and
-// drawn through the ordinary CPU path. Everything the GPU saved on culling is
-// paid back as a pipeline flush plus a download.
-FrameStats Renderer::draw_gs(const Mat4& view_proj, const Mat4& view, const Vec4 planes[6],
-                             const float fog[2]) {
+// Mask path: a compute shader tests one AABB per cube (centre plus half extents
+// along the three axes) and writes one bit per cube. The bitmask is downloaded
+// and expanded on the CPU into an index list, which then drives the ordinary
+// instanced draw. Cost profile: the kernel is nearly free, the download and the
+// expansion are what the CPU path does not pay.
+FrameStats Renderer::draw_mask(const Mat4& view_proj, const Mat4& view, const Vec4 planes[6],
+                               const float fog[2]) {
     FrameStats st;
     const uint32_t total = static_cast<uint32_t>(instances_.size());
     st.total = total;
@@ -579,59 +560,26 @@ FrameStats Renderer::draw_gs(const Mat4& view_proj, const Mat4& view, const Vec4
         visible_.clear();
         return st;
     }
-    ensure_gs_buffers(total);
-
-    float plane_data[24];
-    for (int i = 0; i < 6; ++i) {
-        plane_data[i * 4 + 0] = planes[i].x;
-        plane_data[i * 4 + 1] = planes[i].y;
-        plane_data[i * 4 + 2] = planes[i].z;
-        plane_data[i * 4 + 3] = planes[i].w;
-    }
+    ensure_bench_buffers(total);
 
     double t0 = now_ms();
-    const uint32_t args[4] = {static_cast<uint32_t>(CUBE_VERTS), 0u, 0u, 0u};
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, args);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    bind_fixed_ssbo();
-
-    glUseProgram(prog_gs_);
-    glUniformMatrix4fv(u_gs_vp_, 1, GL_FALSE, view_proj.m);
-    glUniform4fv(u_gs_planes_, 6, plane_data);
-    glUniform1ui(u_gs_frame_, ++gs_frame_);
-
-    // Rasterization is off: the GS emits nothing, it only fills buffers.
-    glEnable(GL_RASTERIZER_DISCARD);
-    glBindVertexArray(vao_gpu_);
-    glDrawArraysInstanced(GL_TRIANGLES, 0, CUBE_VERTS, static_cast<GLsizei>(total));
-    glBindVertexArray(0);
-    glDisable(GL_RASTERIZER_DISCARD);
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    dispatch_mask(planes, total, 0u, false);
     st.cull_ms = static_cast<float>(now_ms() - t0);
 
-    // Blocking download of the compacted list. This is the cost the CPU path
-    // does not have: waiting for the GPU to finish, then copying the list back.
+    // Blocking download of the bitmask: n/8 bytes instead of four bytes per
+    // visible cube, which is the whole point of the mask.
     t0 = now_ms();
-    uint32_t out_args[4] = {};
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
-    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, out_args);
-    uint32_t vis = out_args[1];
-    if (vis > total) vis = total;
-    if (vis > gs_indices_.size()) gs_indices_.resize(vis);
-    if (vis > 0) {
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
-        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(vis) * 4,
-                           gs_indices_.data());
-    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, mask_buf_);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                       static_cast<GLsizeiptr>(mask_words_ * 4), mask_gpu_.data());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     st.readback_ms = static_cast<float>(now_ms() - t0);
 
-    // Gather the instances by index and draw them the standard way.
     t0 = now_ms();
+    const uint32_t vis = expand_mask(mask_gpu_.data(), total, idx_buffer_);
     visible_.clear();
     visible_.reserve(vis);
-    for (uint32_t k = 0; k < vis; ++k) visible_.push_back(instances_[gs_indices_[k]]);
+    for (uint32_t k = 0; k < vis; ++k) visible_.push_back(instances_[idx_buffer_[k]]);
     draw_visible(view_proj, view, fog);
     st.upload_ms = static_cast<float>(now_ms() - t0);
 
@@ -823,107 +771,21 @@ void Renderer::draw_frustum(const Mat4& view_proj, const Vec3 corners[8],
     glBindVertexArray(0);
 }
 
-// ---------------------------------------------------------- cull-only harness
+// ------------------------------------------------------------- mask harness
 // Measures the visibility test on its own: no drawing, no scene, nothing but the
-// six-plane test and the collection of indices.
+// six-plane AABB test and the mask it produces.
 //
-// Two data sources: a stored 16-byte sphere per cube in an SSBO, or the sphere
-// hashed from the cube index in the shader (no per-cube memory at all, which is
-// what makes 500M cubes possible).
-// Two feeds: one geometry-shader invocation per cube (a point) or twelve (a
-// 36-vertex cube, which is what the real pipeline pays).
+// The test is an axis-aligned box: a centre plus half extents along the world
+// axes. A plane rejects the box when the centre lies further behind it than the
+// box's projected extent, dot(n, c) + w < -(|nx|*hx + |ny|*hy + |nz|*hz).
+//
+// Two data sources: 48-byte records in an SSBO (centre and half extents, the same
+// layout the drawn scene uses), or the box hashed from the cube index inside the
+// shader, which needs no per-cube memory at all and is what makes 500M cubes
+// possible. The CPU runs the very same test, so the two masks compare bit for bit.
 
-bool Renderer::cull_bench_init(size_t n, bool procedural, bool points_feed, const Vec3& half) {
-    bench_n_ = n;
-    bench_procedural_ = procedural;
-    bench_points_ = points_feed;
-    bench_half_ = half;
-    bench_frame_ = 0;
-
-    // About 23 % of the cloud survives the frustum, so a quarter plus slack is
-    // plenty and keeps 500M cubes' worth of indices under the 1 GB block limit.
-    bench_cap_ = n / 4 + (1u << 20);
-    bench_indices_.assign(bench_cap_, 0u);
-
-    if (bench_arr_tri_.prog == 0) {
-        bench_arr_tri_.prog =
-            make_geometry_program(CULLONLY_VS, CULLONLY_GS, GS_PASS_FS, "cull-arr-tri");
-        bench_arr_tri_.planes = glGetUniformLocation(bench_arr_tri_.prog, "uPlanes");
-        bench_arr_tri_.frame = glGetUniformLocation(bench_arr_tri_.prog, "uFrame");
-    }
-    if (bench_proc_pts_.prog == 0) {
-        bench_proc_pts_.prog =
-            make_geometry_program(PROC_POINTS_VS, PROC_POINTS_GS, GS_PASS_FS, "cull-proc-pts");
-        bench_proc_pts_.planes = glGetUniformLocation(bench_proc_pts_.prog, "uPlanes");
-        bench_proc_pts_.half = glGetUniformLocation(bench_proc_pts_.prog, "uHalfExtent");
-    }
-    if (bench_proc_tri_.prog == 0) {
-        bench_proc_tri_.prog =
-            make_geometry_program(PROC_TRI_VS, PROC_TRI_GS, GS_PASS_FS, "cull-proc-tri");
-        bench_proc_tri_.planes = glGetUniformLocation(bench_proc_tri_.prog, "uPlanes");
-        bench_proc_tri_.half = glGetUniformLocation(bench_proc_tri_.prog, "uHalfExtent");
-        bench_proc_tri_.frame = glGetUniformLocation(bench_proc_tri_.prog, "uFrame");
-    }
-    if (bench_query_ == 0) glGenQueries(1, &bench_query_);
-
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(bench_cap_ * 4), nullptr,
-                 GL_DYNAMIC_DRAW);
-
-    if (!procedural) {
-        if (bench_spheres_ == 0) glGenBuffers(1, &bench_spheres_);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_spheres_);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * sizeof(Vec4)),
-                     nullptr, GL_DYNAMIC_DRAW);
-    }
-    if (!points_feed) {
-        std::vector<uint32_t> zeros(n, 0u);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, gs_stamp_);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(n * 4), zeros.data(),
-                     GL_DYNAMIC_DRAW);
-    }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, indirect_);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, vis_idx_);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, bench_spheres_);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, gs_stamp_);
-    return true;
-}
-
-void Renderer::cull_bench_upload(const Vec4* spheres, size_t n, size_t first) {
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_spheres_);
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, static_cast<GLintptr>(first * sizeof(Vec4)),
-                    static_cast<GLsizeiptr>(n * sizeof(Vec4)), spheres);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-}
-
-uint32_t Renderer::cull_bench_cpu(const Vec4* spheres, const Vec4 planes[6], float& ms) {
-    const double t0 = now_ms();
-    uint32_t cnt = 0;
-    if (bench_procedural_) {
-        for (size_t i = 0; i < bench_n_; ++i) {
-            const Vec4 s = procedural_sphere(i, bench_half_.x, bench_half_.y, bench_half_.z);
-            if (sphere_inside(planes, Vec3{s.x, s.y, s.z}, s.w)) {
-                if (cnt < bench_cap_) bench_indices_[cnt] = static_cast<uint32_t>(i);
-                ++cnt;
-            }
-        }
-    } else {
-        for (size_t i = 0; i < bench_n_; ++i) {
-            const Vec4& s = spheres[i];
-            if (sphere_inside(planes, Vec3{s.x, s.y, s.z}, s.w)) {
-                if (cnt < bench_cap_) bench_indices_[cnt] = static_cast<uint32_t>(i);
-                ++cnt;
-            }
-        }
-    }
-    ms = static_cast<float>(now_ms() - t0);
-    return cnt;
-}
-
-uint32_t Renderer::cull_bench_gs(const Vec4 planes[6], float& submit_ms, float& gpu_ms,
-                                 float& readback_ms) {
+void Renderer::dispatch_mask(const Vec4 planes[6], size_t n, uint32_t base_offset,
+                             bool procedural) {
     float plane_data[24];
     for (int i = 0; i < 6; ++i) {
         plane_data[i * 4 + 0] = planes[i].x;
@@ -932,54 +794,161 @@ uint32_t Renderer::cull_bench_gs(const Vec4 planes[6], float& submit_ms, float& 
         plane_data[i * 4 + 3] = planes[i].w;
     }
 
-    const BenchProg* bp = bench_procedural_
-                              ? (bench_points_ ? &bench_proc_pts_ : &bench_proc_tri_)
-                              : &bench_arr_tri_;
+    glUseProgram(prog_mask_);
+    glUniform4fv(u_mask_planes_, 6, plane_data);
+    glUniform1ui(u_mask_total_, static_cast<GLuint>(n));
+    glUniform1ui(u_mask_proc_, procedural ? 1u : 0u);
+    glUniform3f(u_mask_half_, bench_half_.x, bench_half_.y, bench_half_.z);
 
-    const uint32_t args[4] = {static_cast<uint32_t>(CUBE_VERTS), 0u, 0u, 0u};
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, args);
+    // One CPU-side call cannot cover more than 65535 groups on this driver, so the
+    // work is split and uBase carries the running offset into the mask.
+    const uint64_t groups = (n + 63) / 64;
+    for (uint64_t done = 0; done < groups;) {
+        uint64_t g = groups - done;
+        if (g > max_cull_groups_) g = max_cull_groups_;
+        glUniform1ui(u_mask_base_, base_offset + static_cast<GLuint>(done * 64));
+        glDispatchCompute(static_cast<GLuint>(g), 1, 1);
+        done += g;
+    }
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+}
+
+uint32_t Renderer::expand_mask(const uint32_t* words, size_t n,
+                               std::vector<uint32_t>& out) const {
+    out.clear();
+    out.reserve(n / 4 + 4096);
+    const size_t word_count = (n + 31) / 32;
+    for (size_t w = 0; w < word_count; ++w) {
+        uint32_t bits = words[w];
+        const size_t base = w * 32;
+        if (base + 32 > n) {  // drop the padding bits of the last word
+            const size_t live = n - base;
+            bits &= live >= 32 ? 0xffffffffu : ((1u << live) - 1u);
+        }
+        while (bits) {
+            out.push_back(static_cast<uint32_t>(base + static_cast<size_t>(__builtin_ctz(bits))));
+            bits &= bits - 1u;
+        }
+    }
+    return static_cast<uint32_t>(out.size());
+}
+
+bool Renderer::mask_bench_init(size_t n, bool procedural, const Vec3& half) {
+    bench_n_ = n;
+    bench_procedural_ = procedural;
+    bench_half_ = half;
+
+    ensure_bench_buffers(n);
+    idx_buffer_.assign(n / 4 + (1u << 20), 0u);
+    mask_cpu_.assign(mask_words_, 0u);
+    mask_gpu_.assign(mask_words_, 0u);
+    if (bench_query_ == 0) glGenQueries(1, &bench_query_);
+
+    if (!procedural) {
+        // 48 bytes per cube, the same record the drawn scene uploads.
+        bench_instances_.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            const Vec4 s = procedural_sphere(i, half.x, half.y, half.z);
+            Instance& in = bench_instances_[i];
+            in.pos_radius[0] = s.x;
+            in.pos_radius[1] = s.y;
+            in.pos_radius[2] = s.z;
+            in.pos_radius[3] = s.w;
+            in.half_ext[0] = 1.0f;
+            in.half_ext[1] = 1.0f;
+            in.half_ext[2] = 1.0f;
+            in.half_ext[3] = 0.0f;
+            in.color[0] = in.color[1] = in.color[2] = in.color[3] = 0.5f;
+        }
+        if (bench_boxes_ == 0) glGenBuffers(1, &bench_boxes_);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_boxes_);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,
+                     static_cast<GLsizeiptr>(n * sizeof(Instance)), nullptr, GL_DYNAMIC_DRAW);
+    }
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, mask_buf_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, procedural ? inst_vbo_ : bench_boxes_);
+    return true;
+}
+
+MaskBenchStats Renderer::mask_bench_cpu(const Vec4 planes[6]) {
+    MaskBenchStats st;
+    const size_t words = (bench_n_ + 31) / 32;
+    std::fill(mask_cpu_.begin(), mask_cpu_.end(), 0u);
 
     const double t0 = now_ms();
-    glUseProgram(bp->prog);
-    glUniform4fv(bp->planes, 6, plane_data);
-    if (bp->half >= 0) glUniform3f(bp->half, bench_half_.x, bench_half_.y, bench_half_.z);
-    if (bp->frame >= 0) glUniform1ui(bp->frame, ++bench_frame_);
-
-    glBeginQuery(GL_TIME_ELAPSED, bench_query_);
-    glEnable(GL_RASTERIZER_DISCARD);
-    glBindVertexArray(vao_gpu_);
-    if (bench_points_) {
-        glDrawArraysInstanced(GL_POINTS, 0, 1, static_cast<GLsizei>(bench_n_));
+    if (bench_procedural_) {
+        for (size_t i = 0; i < bench_n_; ++i) {
+            const Vec4 s = procedural_sphere(i, bench_half_.x, bench_half_.y, bench_half_.z);
+            if (!box_inside(planes, Vec3{s.x, s.y, s.z}, 1.0f, 1.0f, 1.0f)) continue;
+            mask_cpu_[i >> 5] |= 1u << (i & 31u);
+            ++st.visible;
+        }
     } else {
-        glDrawArraysInstanced(GL_TRIANGLES, 0, CUBE_VERTS, static_cast<GLsizei>(bench_n_));
+        for (size_t i = 0; i < bench_n_; ++i) {
+            const Instance& in = bench_instances_[i];
+            if (!box_inside(planes, Vec3{in.pos_radius[0], in.pos_radius[1], in.pos_radius[2]},
+                            in.half_ext[0], in.half_ext[1], in.half_ext[2])) {
+                continue;
+            }
+            mask_cpu_[i >> 5] |= 1u << (i & 31u);
+            ++st.visible;
+        }
     }
-    glBindVertexArray(0);
-    glDisable(GL_RASTERIZER_DISCARD);
+    st.cpu_ms = now_ms() - t0;
+
+    // Keep the mask small: the words past the end stay zero, which matches the GPU.
+    (void)words;
+    return st;
+}
+
+MaskBenchStats Renderer::mask_bench_gpu(const Vec4 planes[6]) {
+    MaskBenchStats st;
+    double t0 = now_ms();
+
+    if (!bench_procedural_) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, bench_boxes_);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                        static_cast<GLsizeiptr>(bench_n_ * sizeof(Instance)),
+                        bench_instances_.data());
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    }
+    st.upload_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    glBeginQuery(GL_TIME_ELAPSED, bench_query_);
+    dispatch_mask(planes, bench_n_, 0u, bench_procedural_);
     glEndQuery(GL_TIME_ELAPSED);
-    submit_ms = static_cast<float>(now_ms() - t0);
+    st.submit_ms = now_ms() - t0;
 
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-
-    // Blocking on purpose: this is exactly the stall the real GS path pays, and
-    // reading the counter first keeps the copy time out of the GPU figure.
     GLuint64 ns = 0;
     glGetQueryObjectui64v(bench_query_, GL_QUERY_RESULT, &ns);
-    gpu_ms = static_cast<float>(ns) / 1e6f;
+    st.gpu_ms = static_cast<double>(ns) / 1e6;
 
-    const double t1 = now_ms();
-    uint32_t out[4] = {};
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, indirect_);
-    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, out);
-    uint32_t vis = out[1];
-    if (vis > bench_cap_) vis = static_cast<uint32_t>(bench_cap_);
-    if (vis > 0) {
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, vis_idx_);
-        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(vis) * 4,
-                           bench_indices_.data());
-    }
+    t0 = now_ms();
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, mask_buf_);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                       static_cast<GLsizeiptr>(mask_words_ * 4), mask_gpu_.data());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    readback_ms = static_cast<float>(now_ms() - t1);
-    return vis;
+    st.readback_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    st.visible = expand_mask(mask_gpu_.data(), bench_n_, idx_buffer_);
+    st.expand_ms = now_ms() - t0;
+
+    // The CPU mask is the reference (mask_bench_cpu runs first).
+    uint32_t diff = 0;
+    const size_t words = (bench_n_ + 31) / 32;
+    for (size_t w = 0; w < words; ++w) {
+        const uint32_t a = mask_cpu_[w];
+        const uint32_t b = mask_gpu_[w];
+        uint32_t x = a ^ b;
+        while (x) {
+            ++diff;
+            x &= x - 1u;
+        }
+    }
+    st.mask_diff = diff;
+    return st;
 }

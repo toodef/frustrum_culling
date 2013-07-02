@@ -84,6 +84,10 @@ bool App::init_cull_bench() {
     return true;
 }
 
+// Two symmetric measurements, nothing drawn: the CPU produces a mask with the
+// AABB test, the GPU produces the same mask from the same input, and the times
+// cover exactly what the question asks for — computing a mask on the CPU versus
+// uploading the boxes, running the kernel and pulling the mask back into RAM.
 void App::run_cull_bench(int frames) {
     const size_t n = args_.count;
     if (frames < 2) frames = 2;
@@ -91,70 +95,52 @@ void App::run_cull_bench(int frames) {
     float hw = 1.0f, hh = 1.0f, hd = 1.0f;
     scene_extent(n, hw, hh, hd);
     const bool procedural = args_.proc;
-    const bool points_feed = procedural && !args_.gs_tri;
 
     const double gen0 = now_seconds();
-    std::vector<Vec4> spheres;
-    if (!procedural) {
-        spheres.resize(n);
-        for (size_t i = 0; i < n; ++i) {
-            const Instance inst = scene_cube_at(i, hw, hh, hd);
-            spheres[i] = Vec4{inst.pos_radius[0], inst.pos_radius[1], inst.pos_radius[2],
-                              inst.pos_radius[3]};
-        }
-    }
-    if (!renderer_.cull_bench_init(n, procedural, points_feed, Vec3{hw, hh, hd})) {
-        std::fprintf(stderr, "cull bench init failed\n");
+    if (!renderer_.mask_bench_init(n, procedural, Vec3{hw, hh, hd})) {
+        std::fprintf(stderr, "mask bench init failed\n");
         return;
-    }
-    if (!procedural) {
-        // stream in chunks so the upload does not need a second full copy
-        const size_t chunk = 2000000;
-        for (size_t first = 0; first < n; first += chunk) {
-            const size_t left = n - first;
-            const size_t cnt = (left < chunk) ? left : chunk;
-            renderer_.cull_bench_upload(spheres.data() + first, cnt, first);
-        }
     }
     const double gen_ms = (now_seconds() - gen0) * 1000.0;
 
     Vec4 planes[6];
     camera_.frustum_planes(planes);
 
-    double sum_cpu = 0.0, sum_submit = 0.0, sum_gpu = 0.0, sum_rb = 0.0;
-    uint32_t visible = 0;
+    // The CPU mask is the reference: it runs first and stays in the renderer, so
+    // every GPU frame can be compared against it bit for bit.
+    MaskBenchStats ref = renderer_.mask_bench_cpu(planes);
+
+    MaskBenchStats acc;
     for (int f = 0; f < frames; ++f) {
-        if (mode_ == CullMode::Cpu) {
-            float ms = 0.0f;
-            visible = renderer_.cull_bench_cpu(spheres.empty() ? nullptr : spheres.data(),
-                                               planes, ms);
-            if (f > 0) sum_cpu += ms;
-        } else {
-            float sub = 0.0f, gpu = 0.0f, rb = 0.0f;
-            visible = renderer_.cull_bench_gs(planes, sub, gpu, rb);
-            if (f > 0) {
-                sum_submit += sub;
-                sum_gpu += gpu;
-                sum_rb += rb;
-            }
+        MaskBenchStats st = renderer_.mask_bench_gpu(planes);
+        if (f > 0) {
+            acc.upload_ms += st.upload_ms;
+            acc.submit_ms += st.submit_ms;
+            acc.gpu_ms += st.gpu_ms;
+            acc.readback_ms += st.readback_ms;
+            acc.expand_ms += st.expand_ms;
+            acc.visible = st.visible;
+            acc.mask_diff = st.mask_diff;
         }
     }
 
-    const double measured = static_cast<double>(frames - 1);
+    const double k = static_cast<double>(frames - 1);
     if (mode_ == CullMode::Cpu) {
         std::printf(
-            "CULLBENCH mode=CPU cubes=%zu feed=cpu data=%s frames=%d test_ms=%.3f "
-            "visible=%u gen_ms=%.0f\n",
-            n, procedural ? "proc" : "array", frames - 1, sum_cpu / measured, visible, gen_ms);
+            "MASKBENCH mode=CPU cubes=%zu data=%s frames=%d mask_ms=%.3f visible=%u "
+            "bytes=%zu gen_ms=%.0f\n",
+            n, procedural ? "proc" : "array", frames - 1, ref.cpu_ms, ref.visible,
+            (n + 7) / 8, gen_ms);
     } else {
-        const double gpu = sum_gpu / measured;
-        const double rb = sum_rb / measured;
-        const double sub = sum_submit / measured;
+        const double up = acc.upload_ms / k, sub = acc.submit_ms / k, gpu = acc.gpu_ms / k;
+        const double rb = acc.readback_ms / k, ex = acc.expand_ms / k;
         std::printf(
-            "CULLBENCH mode=GS  cubes=%zu feed=%s data=%s frames=%d submit_ms=%.3f "
-            "gpu_ms=%.3f readback_ms=%.3f total_ms=%.3f visible=%u gen_ms=%.0f\n",
-            n, points_feed ? "points" : "tri", procedural ? "proc" : "array", frames - 1, sub,
-            gpu, rb, sub + gpu + rb, visible, gen_ms);
+            "MASKBENCH mode=GPU cubes=%zu data=%s frames=%d upload_ms=%.3f submit_ms=%.3f "
+            "gpu_ms=%.3f readback_ms=%.3f expand_ms=%.3f total_ms=%.3f visible=%u "
+            "cpu_visible=%u mask_diff=%u bytes=%zu gen_ms=%.0f\n",
+            n, procedural ? "proc" : "array", frames - 1, up, sub, gpu, rb, ex,
+            up + sub + gpu + rb + ex, acc.visible, ref.visible, acc.mask_diff, (n + 7) / 8,
+            gen_ms);
     }
     std::fflush(stdout);
 }
@@ -415,7 +401,7 @@ void App::draw_hud() {
     float mode_color[4] = {1.0f, 0.72f, 0.30f, 1.0f};
     if (mode_ == CullMode::Gpu) {
         mode_color[0] = 0.40f; mode_color[1] = 1.0f; mode_color[2] = 0.62f;
-    } else if (mode_ == CullMode::Gs) {
+    } else if (mode_ == CullMode::Mask) {
         mode_color[0] = 1.0f; mode_color[1] = 0.45f; mode_color[2] = 0.45f;
     }
 
@@ -454,8 +440,10 @@ void App::draw_hud() {
         std::snprintf(buf, sizeof buf, "GPU KERNEL %6.2f ms (GL_TIMESTAMP) + indirect draw",
                       stats_.gpu_cull_ms);
     } else {
-        std::snprintf(buf, sizeof buf, "GS PASS %5.2f ms  DOWNLOAD %5.2f ms STALL  GATHER %5.2f ms",
-                      stats_.cull_ms, stats_.readback_ms, stats_.upload_ms);
+        std::snprintf(buf, sizeof buf,
+                      "MASK PASS %5.2f ms  DOWNLOAD %5.2f ms  EXPAND %5.2f ms (%zu KB)",
+                      stats_.cull_ms, stats_.readback_ms, stats_.upload_ms,
+                      (static_cast<size_t>(stats_.total) + 7) / 8 / 1024);
     }
     hud_line(hud_, buf, 16.0f, y, s, white);
     y += line_h;

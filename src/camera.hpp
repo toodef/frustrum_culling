@@ -74,3 +74,18 @@ inline bool sphere_inside(const Vec4 planes[6], const Vec3& c, float radius) {
     }
     return true;
 }
+
+// Axis-aligned box against the six planes. Unlike the sphere test the extent is
+// projected onto the plane normal, |nx|*hx + |ny|*hy + |nz|*hz, so unnormalized
+// planes are handled correctly. Identical arithmetic to MASK_CS, which is what
+// lets the CPU and GPU masks be compared bit for bit.
+inline bool box_inside(const Vec4 planes[6], const Vec3& c, float hx, float hy, float hz) {
+    for (int i = 0; i < 6; ++i) {
+        const Vec4& p = planes[i];
+        const float d = p.x * c.x + p.y * c.y + p.z * c.z + p.w;
+        const float r = (p.x < 0.0f ? -p.x : p.x) * hx + (p.y < 0.0f ? -p.y : p.y) * hy +
+                        (p.z < 0.0f ? -p.z : p.z) * hz;
+        if (d < -r) return false;
+    }
+    return true;
+}

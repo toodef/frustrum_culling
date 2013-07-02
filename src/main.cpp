@@ -54,7 +54,7 @@ void print_usage() {
         "\n"
         "OPTIONS:\n"
         "    --count N          number of cubes (default 500000; the cloud grows with it)\n"
-        "    --mode cpu|gpu|gs start culling path: CPU loop, compute shader, geometry shader\n"
+        "    --mode cpu|gpu|mask start path: CPU loop, compute shader, GPU mask + readback\n"
         "    --vsync            enable vsync (default off, so the FPS counter is uncapped)\n"
         "    --size WxH         window size (default 1280x720)\n"
         "    --frames N         render N frames and exit (benchmark mode)\n"
@@ -64,14 +64,14 @@ void print_usage() {
         "    --msaa N           MSAA sample count: 0 (default), 2, 4, 8\n"
         "    --cull-offset D,X  debug: frustum yawed D degrees and pushed X units\n"
         "    --selftest         run the CPU-side frustum/scene checks and exit\n"
-        "    --cull-only        measure the culling test alone (no drawing, 16 B per cube,\n"
-        "                       up to 50M cubes) and print a CULLBENCH line\n"
+        "    --cull-only        measure the mask alone (no drawing, one bit per cube) and\n"
+        "                       print a MASKBENCH line; --proc removes the upload\n"
         "    -h, --help         show this help\n"
         "\n"
         "KEYS:\n"
         "    WASD / SPACE / CTRL   fly (SHIFT = boost)\n"
         "    LMB drag              look around\n"
-        "    M                     switch culling: CPU -> compute shader -> geometry shader\n"
+        "    M                     switch culling: CPU -> compute shader -> GPU mask\n"
         "    F                     freeze camera, fly the drawn frustum; again = step in\n"
         "    G                     ghost pass (culled cubes at alpha 0.2)\n"
         "    V                     vsync on/off\n"
@@ -92,8 +92,8 @@ void parse_args(int argc, char** argv, Args& args) {
             const char* m = argv[++i];
             if (std::strcmp(m, "gpu") == 0) {
                 args.mode = CullMode::Gpu;
-            } else if (std::strcmp(m, "gs") == 0) {
-                args.mode = CullMode::Gs;
+            } else if (std::strcmp(m, "mask") == 0) {
+                args.mode = CullMode::Mask;
             } else {
                 args.mode = CullMode::Cpu;
             }
@@ -116,8 +116,6 @@ void parse_args(int argc, char** argv, Args& args) {
             args.cull_only = true;
         } else if (a == "--proc") {
             args.proc = true;
-        } else if (a == "--gs-tri") {
-            args.gs_tri = true;
         } else if (a == "--cull-offset" && i + 1 < argc) {
             float deg = 0.0f, dist = 0.0f;
             if (std::sscanf(argv[++i], "%f,%f", &deg, &dist) == 2) {
