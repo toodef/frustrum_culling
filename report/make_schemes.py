@@ -21,6 +21,7 @@ GREY = "#8a8a8a"
 CPU_C = "#D55E00"
 GPU_C = "#0072B2"
 MASK_C = "#009E73"
+C_EXTRA = "#CC79A7"
 FILL = "#f2f2f2"
 
 plt.rcParams.update({
@@ -90,7 +91,7 @@ def fig_what():
             fontsize=10.5, ha="center", color=INK, weight="bold")
     ax.text(50, 1, "в демке кубиков от 100 тысяч до 500 миллионов, и 77 % из них в кадр не попадают",
             fontsize=8.5, ha="center", color=GREY)
-    save(fig, "fig7_what_is_culling")
+    save(fig, "scheme1_what")
 
 
 def fig_paths():
@@ -136,7 +137,7 @@ def fig_paths():
     ax.text(1, 3.5, "синим путём ответ остаётся на видеокарте — CPU не знает, сколько кубиков видно;\n"
                     "зелёным путём ответ возвращается, но не списком, а одним битом на кубик",
             fontsize=8.3, color=GREY, linespacing=1.5)
-    save(fig, "fig8_three_paths")
+    save(fig, "scheme2_paths")
 
 
 def fig_mask():
@@ -186,13 +187,86 @@ def fig_mask():
     arrow(ax, (75, 71), (75, 66), color=INK)
     arrow(ax, (75, 51), (75, 46), color=INK)
     arrow(ax, (75, 31), (75, 26), color=INK)
-    save(fig, "fig9_mask_explained")
+    save(fig, "scheme3_mask")
+
+
+
+def fig_flow():
+    """The whole algorithm as a block diagram: no code, no GL names."""
+    fig, ax = plt.subplots(figsize=(7.0, 5.0))
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 100)
+    ax.axis("off")
+
+    def diamond(x, y, w, h, text, color):
+        ax.add_patch(Polygon([[x + w / 2, y + h], [x + w, y + h / 2], [x + w / 2, y],
+                              [x, y + h / 2]], closed=True, facecolor="#fffaf5",
+                             edgecolor=color, linewidth=1.3, zorder=3))
+        ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", fontsize=8.0,
+                color=INK, zorder=4, linespacing=1.3)
+
+    def arr(p0, p1, color=INK, rad=0.0, style="-|>", ls="-"):
+        ax.add_patch(FancyArrowPatch(p0, p1, arrowstyle=style, mutation_scale=11,
+                                     linewidth=1.1, color=color, shrinkA=1, shrinkB=2,
+                                     zorder=2, linestyle=ls,
+                                     connectionstyle=f"arc3,rad={rad}"))
+
+    def lbl(x, y, text, color=GREY, rot=0, size=7.6):
+        ax.text(x, y, text, fontsize=size, color=color, ha="center", va="center",
+                rotation=rot, zorder=5,
+                bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none"))
+
+    ax.text(2, 96, "что делает алгоритм за один кадр", fontsize=12, weight="bold", color=INK)
+
+    # ---- the per-cube loop lives inside a dashed frame
+    ax.add_patch(FancyBboxPatch((2, 20), 48, 68, boxstyle="round,pad=0,rounding_size=1.2",
+                                linewidth=1.0, edgecolor=GREY, facecolor="#fcfcfc",
+                                linestyle=(0, (4, 3)), zorder=1))
+    ax.text(4, 86.5, "повторяем для каждого кубика", fontsize=8.2, color=GREY)
+
+    box(ax, 6, 71, 40, 11, "взять кубик:\nцентр и полуразмеры", INK, size=8.0)
+    arr((26, 71), (26, 64))
+    diamond(6, 42, 40, 22, "кубик целиком\nза границей кадра?", CPU_C)
+
+    arr((14, 42), (14, 36), color=CPU_C)
+    lbl(15.5, 39.5, "да", CPU_C)
+    box(ax, 4, 27, 20, 9, "бит 0:\nне виден", GREY, face="#f7f7f7", size=7.8)
+
+    arr((38, 42), (38, 36), color=MASK_C)
+    lbl(36.5, 39.5, "нет", MASK_C)
+    box(ax, 28, 27, 20, 9, "бит 1:\nвиден", MASK_C, face="#f5fbf8", size=7.8)
+
+    # loop back to "take the next cube"
+    ax.plot([38, 47.5, 47.5], [27, 27, 77], color=GREY, lw=1.0, ls="--", zorder=2)
+    arr((47.5, 77), (46, 77), color=GREY, ls="--")
+    lbl(50.2, 52, "следующий\nкубик", "#3a3a3a", rot=90, size=8.4)
+
+    # ---- after the loop
+    ax.add_patch(FancyArrowPatch((50, 78), (58, 78), arrowstyle="-|>", mutation_scale=14,
+                                 linewidth=1.8, color=INK, zorder=2))
+    ax.text(54, 82, "когда все проверены", fontsize=8.0, color=INK, ha="center",
+            zorder=5)
+
+    box(ax, 58, 72, 40, 12, "маска готова:\n1 бит на каждый кубик", MASK_C,
+        face="#f5fbf8", size=8.0)
+    arr((78, 72), (78, 65))
+    box(ax, 58, 55, 40, 10, "скопировать маску\nв память компьютера", GPU_C, size=8.0)
+    arr((78, 55), (78, 48))
+    box(ax, 58, 38, 40, 10, "развернуть биты\nв номера кубиков", C_EXTRA, size=8.0)
+    arr((78, 38), (78, 31))
+    box(ax, 58, 21, 40, 10, "нарисовать только эти кубики", CPU_C, size=8.0)
+
+    ax.text(2, 12, "кубик считается видимым, если хотя бы на одной стороне остался внутри кадра:\n"
+                   "алгоритм может оставить лишний кубик, но никогда не выбросит видимый",
+            fontsize=7.6, color=GREY, linespacing=1.5)
+    save(fig, "scheme4_flow")
 
 
 def main():
     fig_what()
     fig_paths()
     fig_mask()
+    fig_flow()
 
 
 if __name__ == "__main__":
