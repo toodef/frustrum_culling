@@ -35,7 +35,7 @@
 ## Сборка и запуск
 
 Нужны cmake ≥ 3.20, ninja (или любой другой генератор) и компилятор с C++11.
-Проверено на MinGW-w64 g++ 13.2.0 (UCRT).
+Проверено на MinGW-w64 g++ 13.2.0 (UCRT), стандарт C++11.
 
 ```bat
 build.bat                       :: cmake -G Ninja + ninja
@@ -53,7 +53,7 @@ build\frustrum_culling_cpp.exe --count 300000
 Без cmake, одной командой:
 
 ```bat
-g++ -std=c++17 -O2 -Isrc src\*.cpp -o frustrum_culling_cpp.exe -lopengl32 -lgdi32 -luser32
+g++ -std=c++11 -O2 -Isrc src\*.cpp -o frustrum_culling_cpp.exe -lopengl32 -lgdi32 -luser32
 ```
 
 Самопроверка математики и генератора сцены (без окна и без GPU):

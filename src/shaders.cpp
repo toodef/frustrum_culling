@@ -1,8 +1,5 @@
 #include "shaders.hpp"
 
-// GLSL sources. Every block here is compiled at run time; the C++ side only
-// carries the text.
-
 const char* const CUBE_VS_CPU = R"GLSL(#version 430 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -154,7 +151,7 @@ layout(std430, binding = 3) writeonly buffer Flags      { uint uFlags[]; };
 
 uniform vec4  uPlanes[6];
 uniform uint  uTotal;
-uniform uint  uBase;    // first cube handled by this dispatch
+uniform uint  uBase;
 
 void main() {
     uint i = uBase + gl_GlobalInvocationID.x;
@@ -180,7 +177,7 @@ void main() {
 const char* const LINE_VS = R"GLSL(#version 430 core
 layout(location = 0) in vec3 aPos;
 uniform mat4 uViewProj;
-uniform vec2 uOffset;   // NDC nudge; several taps fake a thicker line
+uniform vec2 uOffset;
 void main() {
     vec4 p = uViewProj * vec4(aPos, 1.0);
     p.xy += uOffset * p.w;
@@ -217,12 +214,6 @@ void main() {
 )GLSL";
 
 const char* const MASK_CS = R"GLSL(#version 430 core
-// Writes a one-bit-per-cube visibility mask. The test is an axis-aligned box
-// against the six frustum planes: the plane's support radius is the projected
-// extent of the box, |nx|*hx + |ny|*hy + |nz|*hz.
-//
-// 64 threads per group -> 64 bits = two 32-bit words, assembled in shared memory
-// so the mask is written without a single global atomic.
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 5) writeonly buffer Mask      { uint uMask[]; };
@@ -230,9 +221,9 @@ layout(std430, binding = 2) readonly  buffer Instances { vec4 uInst[]; };
 
 uniform vec4  uPlanes[6];
 uniform uint  uTotal;
-uniform uint  uBase;        // first cube handled by this dispatch
-uniform uint  uProcedural;  // 0: read the instance buffer, 1: hash from the index
-uniform vec3  uHalfExtent;  // cloud half extents, procedural path only
+uniform uint  uBase;
+uniform uint  uProcedural;
+uniform vec3  uHalfExtent;
 
 shared uint sWords[2];
 
@@ -268,7 +259,7 @@ void main() {
                      u01(lo_bias(g ^ 0x02e5be93u)),
                      u01(lo_bias(g ^ 0x967a889bu))) * 2.0 - 1.0;
             c *= uHalfExtent;
-            h = vec3(1.0);  // unit cubes, matching the CPU side byte for byte
+            h = vec3(1.0);
         } else {
             uint b = i * 3u;
             c = uInst[b + 0u].xyz;
